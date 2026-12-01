@@ -7,4 +7,4 @@
 - 文件格式参考 Storyboarder 3.0.0：`项目名/项目名.storyboarder` + `images/board-N-UID-{reference,fill,tone,pencil,ink,notes}.png`、`-thumbnail.png`、`-posterframe.jpg`；画布 900 高 × 900·比例 宽。导入时 `shot-generator` 层并进「参考」层。
 - 本机预览：`.claude/launch.json` 里的 `storyboard-pad`（python http.server，端口 8765）。
 - 改了文件后把 `sw.js` 里的 `CACHE` 版本号和 `index.html` 的 `?v=` 一起加 1。
-- 托管：不放 VPS（Aya 2026-11-30 说的）。
+- 托管：GitHub Pages，https://ayab216.github.io/storyboard-pad/ （仓库 ayab216/storyboard-pad，main 分支根目录）。改完 `git push` 就会自动更新。不放 VPS（Aya 2026-11-30 说的）。
