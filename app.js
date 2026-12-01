@@ -169,7 +169,7 @@ let P = null;          // 当前项目
 let cur = 0;           // 当前格
 let W = 1600, H = 900; // 画布像素
 const layerCanvas = {}, layerCtx = {}, shadow = {};
-let strokeCanvas, strokeCtx, onionCanvas, onionCtx;
+let strokeCanvas, strokeCtx, previewCanvas, previewCtx, onionCanvas, onionCtx;
 let activeLayer = 'pencil';
 const dirty = new Set();
 const undoStacks = new Map();
@@ -270,6 +270,7 @@ function buildPaper() {
   }
   onionCanvas = mkCanvas(W, H, 'onion'); onionCtx = onionCanvas.getContext('2d'); paper.append(onionCanvas);
   strokeCanvas = mkCanvas(W, H); strokeCtx = strokeCanvas.getContext('2d'); // 不放进页面，只在内存里用
+  previewCanvas = mkCanvas(W, H); previewCtx = previewCanvas.getContext('2d');
   applyLayerUI();
 }
 function getShadow(k) {
@@ -363,7 +364,7 @@ function beginStroke(e) {
   }
   for (const k of targets) { const s = getShadow(k); s.ctx.clearRect(0, 0, W, H); s.ctx.drawImage(layerCanvas[k], 0, 0); }
   stroke = {
-    id: e.pointerId, ptype: e.pointerType, tool, isEraser, targets,
+    id: e.pointerId, ptype: e.pointerType, tool, isEraser, targets, events: 1, lastPressure: e.pressure || 0,
     rect: paper.getBoundingClientRect(), bbox: [Infinity, Infinity, -Infinity, -Infinity], mileage: 0,
   };
   if (isEraser) {
@@ -376,8 +377,9 @@ function beginStroke(e) {
     // 笔迹先画在不显示的 strokeCanvas 上，再和落笔前的快照一起直接合成到图层里显示，
     // 画的时候和抬笔后都是同一张画布，避免两张画布显示错位导致线条"跳一下"
     strokeCtx.clearRect(0, 0, W, H);
-    strokeCtx.strokeStyle = strokeCtx.fillStyle = tool.color;
-    strokeCtx.lineCap = 'round'; strokeCtx.lineJoin = 'round';
+    for (const c of [strokeCtx, previewCtx]) {
+      c.strokeStyle = c.fillStyle = tool.color; c.lineCap = 'round'; c.lineJoin = 'round';
+    }
   }
   const p = toPaperPt(e, stroke.rect, tool);
   stroke.sm = { ...p }; stroke.last = p; stroke.mid = null;
@@ -387,13 +389,15 @@ function beginStroke(e) {
 }
 
 // 把"落笔前的图层 + 这一笔"合成回图层（只重画笔迹所在的矩形）
-function compositeStroke(s, r) {
+// 画的过程中，笔迹最后一小段（中点→笔尖）先画在 previewCanvas 上临时显示，
+// 抬笔时正式画进 strokeCanvas，两者形状完全一样，所以抬笔那一下画面不会变
+function compositeStroke(s, r, src = strokeCanvas) {
   const k = s.tool.layer, ctx = layerCtx[k];
   ctx.save();
   ctx.clearRect(r.x, r.y, r.w, r.h);
   ctx.drawImage(shadow[k].c, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
   ctx.globalAlpha = s.tool.opacity;
-  ctx.drawImage(strokeCanvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+  ctx.drawImage(src, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
   ctx.restore();
 }
 let previewRaf = 0;
@@ -401,15 +405,21 @@ function schedulePreview() {
   if (!stroke || stroke.isEraser || previewRaf) return;
   previewRaf = requestAnimationFrame(() => {
     previewRaf = 0;
-    if (!stroke || stroke.isEraser) return;
-    const r = strokeRect(stroke); if (r) compositeStroke(stroke, r);
+    const s = stroke;
+    if (!s || s.isEraser) return;
+    if (!s.mid) { const r = strokeRect(s); if (r) compositeStroke(s, r); return; }
+    grow(s.last.x, s.last.y, s.last.w);
+    const r = strokeRect(s); if (!r) return;
+    previewCtx.clearRect(r.x, r.y, r.w, r.h);
+    previewCtx.drawImage(strokeCanvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+    curve(s.mid, s.last, s.last, [previewCtx]);
+    compositeStroke(s, r, previewCanvas);
   });
 }
 
-function curve(a, c, b) {
+function curve(a, c, b, ctxs = strokeTargets()) {
   const len = Math.hypot(c.x - a.x, c.y - a.y) + Math.hypot(b.x - c.x, b.y - c.y);
   const n = Math.max(1, Math.ceil(len / 1.5));
-  const ctxs = strokeTargets();
   let px = a.x, py = a.y, pw = a.w;
   for (let i = 1; i <= n; i++) {
     const t = i / n, mt = 1 - t;
@@ -454,7 +464,9 @@ function endStroke() {
     for (const k of s.targets) layerCtx[k].restore();
   } else {
     cancelAnimationFrame(previewRaf); previewRaf = 0;
+    const dbg = settings.debugStroke && r ? layerCtx[s.tool.layer].getImageData(r.x, r.y, r.w, r.h) : null;
     if (r) compositeStroke(s, r);
+    if (dbg) reportStrokeDiff(dbg, layerCtx[s.tool.layer].getImageData(r.x, r.y, r.w, r.h), s);
     strokeCtx.clearRect(0, 0, W, H);
   }
   stroke = null;
@@ -468,6 +480,17 @@ function endStroke() {
   if (!s.isEraser) b.layers[s.tool.layer] = true;
   b.lineMileage = (b.lineMileage || 0) + s.mileage;
   markDirty(s.targets);
+}
+
+// 调试：比较抬笔前屏幕上的样子和抬笔后的样子
+function reportStrokeDiff(a, b, s) {
+  let changed = 0;
+  const cen = img => { let sa = 0, sx = 0, sy = 0; const d = img.data, w = img.width;
+    for (let i = 3; i < d.length; i += 4) if (d[i]) { const p = (i - 3) / 4; sa += d[i]; sx += d[i] * (p % w); sy += d[i] * Math.floor(p / w); }
+    return sa ? [sx / sa, sy / sa] : [0, 0]; };
+  for (let i = 0; i < a.data.length; i++) if (Math.abs(a.data[i] - b.data[i]) > 8) changed++;
+  const [ax, ay] = cen(a), [bx, by] = cen(b);
+  toast(`抬笔变化 ${Math.round(changed / 4)} 像素 · 重心移动 ${(bx - ax).toFixed(2)}, ${(by - ay).toFixed(2)} · ${s.events} 个采样 · 末压感 ${s.lastPressure.toFixed(2)}`, 5000);
 }
 
 function cancelStroke() {
@@ -602,7 +625,10 @@ stage.addEventListener('pointermove', e => {
   }
   if (stroke && e.pointerId === stroke.id) {
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
-    for (const ev of (evs.length ? evs : [e])) addPoint(toPaperPt(ev, stroke.rect, stroke.tool));
+    for (const ev of (evs.length ? evs : [e])) {
+      addPoint(toPaperPt(ev, stroke.rect, stroke.tool));
+      stroke.events++; stroke.lastPressure = ev.pressure || 0;
+    }
     schedulePreview();
   }
 });
@@ -1310,6 +1336,7 @@ async function openSettings() {
       row('手指也能画画', settings.penSeen ? '已检测到手写笔。关掉时手指只用来移动、缩放画布（防手掌误触）' : '还没检测到手写笔，目前手指可以画', chk('fingerDraw')),
       row('防抖', '让线条更顺，越高越稳但会有一点拖尾', h('input', { type: 'range', min: 0, max: 150, value: Math.round(settings.stabilizer * 100), oninput: e => { settings.stabilizer = +e.target.value / 100; saveSettings(); } })),
       row('播放和视频显示台词字幕', null, chk('subtitles')),
+      row('笔迹调试', '每次抬笔显示这一下画面变化了多少（排查线条跳动用）', chk('debugStroke')),
       row('新格子默认时长', null, defSel),
       row('帧率', '只影响帧数显示和导出', fpsSel),
       row('手势', '两指捏合/拖动 = 缩放和移动画布，两指轻点 = 撤销，三指轻点 = 重做。只用笔画画时，单根手指和手掌不会动画布', h('span')),
