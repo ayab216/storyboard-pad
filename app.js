@@ -269,8 +269,7 @@ function buildPaper() {
     paper.append(c);
   }
   onionCanvas = mkCanvas(W, H, 'onion'); onionCtx = onionCanvas.getContext('2d'); paper.append(onionCanvas);
-  strokeCanvas = mkCanvas(W, H, 'stroke'); strokeCtx = strokeCanvas.getContext('2d'); strokeCanvas.style.display = 'none';
-  paper.append(strokeCanvas);
+  strokeCanvas = mkCanvas(W, H); strokeCtx = strokeCanvas.getContext('2d'); // 不放进页面，只在内存里用
   applyLayerUI();
 }
 function getShadow(k) {
@@ -374,10 +373,9 @@ function beginStroke(e) {
       c.lineCap = 'round'; c.lineJoin = 'round';
     }
   } else {
-    layerCanvas[tool.layer].after(strokeCanvas);
+    // 笔迹先画在不显示的 strokeCanvas 上，再和落笔前的快照一起直接合成到图层里显示，
+    // 画的时候和抬笔后都是同一张画布，避免两张画布显示错位导致线条"跳一下"
     strokeCtx.clearRect(0, 0, W, H);
-    strokeCanvas.style.opacity = tool.opacity * P.layerUI[tool.layer].opacity;
-    strokeCanvas.style.display = '';
     strokeCtx.strokeStyle = strokeCtx.fillStyle = tool.color;
     strokeCtx.lineCap = 'round'; strokeCtx.lineJoin = 'round';
   }
@@ -385,6 +383,27 @@ function beginStroke(e) {
   stroke.sm = { ...p }; stroke.last = p; stroke.mid = null;
   for (const ctx of strokeTargets()) { ctx.beginPath(); ctx.arc(p.x, p.y, p.w / 2, 0, Math.PI * 2); ctx.fill(); }
   grow(p.x, p.y, p.w);
+  schedulePreview();
+}
+
+// 把"落笔前的图层 + 这一笔"合成回图层（只重画笔迹所在的矩形）
+function compositeStroke(s, r) {
+  const k = s.tool.layer, ctx = layerCtx[k];
+  ctx.save();
+  ctx.clearRect(r.x, r.y, r.w, r.h);
+  ctx.drawImage(shadow[k].c, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+  ctx.globalAlpha = s.tool.opacity;
+  ctx.drawImage(strokeCanvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+  ctx.restore();
+}
+let previewRaf = 0;
+function schedulePreview() {
+  if (!stroke || stroke.isEraser || previewRaf) return;
+  previewRaf = requestAnimationFrame(() => {
+    previewRaf = 0;
+    if (!stroke || stroke.isEraser) return;
+    const r = strokeRect(stroke); if (r) compositeStroke(stroke, r);
+  });
 }
 
 function curve(a, c, b) {
@@ -434,13 +453,9 @@ function endStroke() {
   if (s.isEraser) {
     for (const k of s.targets) layerCtx[k].restore();
   } else {
-    if (r) {
-      const ctx = layerCtx[s.tool.layer];
-      ctx.save(); ctx.globalAlpha = s.tool.opacity;
-      ctx.drawImage(strokeCanvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
-      ctx.restore();
-    }
-    strokeCtx.clearRect(0, 0, W, H); strokeCanvas.style.display = 'none';
+    cancelAnimationFrame(previewRaf); previewRaf = 0;
+    if (r) compositeStroke(s, r);
+    strokeCtx.clearRect(0, 0, W, H);
   }
   stroke = null;
   if (!r) return;
@@ -462,7 +477,12 @@ function cancelStroke() {
       const c = layerCtx[k]; c.restore();
       c.clearRect(0, 0, W, H); c.drawImage(shadow[k].c, 0, 0);
     }
-  } else { strokeCtx.clearRect(0, 0, W, H); strokeCanvas.style.display = 'none'; }
+  } else {
+    cancelAnimationFrame(previewRaf); previewRaf = 0;
+    const c = layerCtx[s.tool.layer];
+    c.clearRect(0, 0, W, H); c.drawImage(shadow[s.tool.layer].c, 0, 0);
+    strokeCtx.clearRect(0, 0, W, H);
+  }
   stroke = null;
 }
 
@@ -567,7 +587,7 @@ stage.addEventListener('pointerdown', e => {
   }
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (e.pointerType === 'pen' && gesture) { gesture = null; touches.clear(); }
-  stage.setPointerCapture(e.pointerId);
+  try { stage.setPointerCapture(e.pointerId); } catch { /* 指针已失效 */ }
   beginStroke(e);
 });
 
@@ -583,6 +603,7 @@ stage.addEventListener('pointermove', e => {
   if (stroke && e.pointerId === stroke.id) {
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
     for (const ev of (evs.length ? evs : [e])) addPoint(toPaperPt(ev, stroke.rect, stroke.tool));
+    schedulePreview();
   }
 });
 
