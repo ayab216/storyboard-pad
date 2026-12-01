@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#f7f4ef">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>分镜本</title>
+<link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+
+<!-- 项目列表 -->
+<div id="home" class="screen">
+  <header class="home-head">
+    <div class="brand"><img src="icon-192.png" alt=""><div><h1>分镜本</h1><p>平板上的分镜草稿本 · 可与 Storyboarder 互通</p></div></div>
+    <div class="spacer"></div>
+    <button id="btnImport">导入 Storyboarder 项目</button>
+    <button id="btnNew" class="primary">＋ 新建分镜</button>
+  </header>
+  <main id="projectList" class="project-grid"></main>
+  <footer class="home-foot">作品只保存在这台设备的浏览器里。清除浏览器数据会删掉它们，记得定期「导出 → Storyboarder 项目」备份。</footer>
+</div>
+
+<!-- 编辑器 -->
+<div id="editor" class="screen hidden">
+  <header class="topbar">
+    <button id="btnHome" class="icon-btn" title="回到项目列表"></button>
+    <button id="projName" class="title-btn" title="点击改名"></button>
+    <span id="saveState" class="save-state"></span>
+    <div class="spacer"></div>
+    <button id="btnUndo" class="icon-btn" title="撤销（两指轻点）"></button>
+    <button id="btnRedo" class="icon-btn" title="重做（三指轻点）"></button>
+    <span class="sep"></span>
+    <button id="btnFlip" class="icon-btn" title="水平翻转画布（只是看，不改画）"></button>
+    <button id="btnFit" class="icon-btn" title="画布适应屏幕"></button>
+    <button id="btnOnion" class="icon-btn" title="洋葱皮：叠显上一格"></button>
+    <span class="sep"></span>
+    <button id="btnPlay" class="primary play-btn"></button>
+    <button id="btnExport" class="icon-btn" title="导出"></button>
+    <button id="btnSettings" class="icon-btn" title="设置"></button>
+    <button id="btnPanel" class="icon-btn" title="显示/隐藏右侧面板"></button>
+  </header>
+
+  <div class="main">
+    <aside id="tools" class="tools"></aside>
+    <div id="stage" class="stage"><div id="paper" class="paper"></div></div>
+    <aside id="panel" class="panel">
+      <section>
+        <div class="board-head">
+          <div><div id="bTitle" class="b-title"></div><div id="bStart" class="b-sub"></div></div>
+          <label class="switch" title="从这一格开始一个新镜头"><input type="checkbox" id="bNewShot"><span>新镜头</span></label>
+        </div>
+      </section>
+      <section>
+        <div class="label">时长</div>
+        <div class="dur-row">
+          <button id="bDurMinus" class="step">−</button>
+          <input id="bDur" type="number" inputmode="decimal" min="0.1" step="0.1"><span class="unit">秒</span>
+          <button id="bDurPlus" class="step">＋</button>
+        </div>
+        <div id="bDurChips" class="chips"></div>
+        <div id="bFrames" class="b-sub"></div>
+      </section>
+      <section>
+        <div class="label">台词</div>
+        <textarea id="bDialogue" rows="2" placeholder="角色说的话"></textarea>
+        <div class="label">动作</div>
+        <textarea id="bAction" rows="2" placeholder="画面里发生了什么"></textarea>
+        <div class="label">备注</div>
+        <textarea id="bNotes" rows="2" placeholder="镜头运动、音效、想法……"></textarea>
+      </section>
+      <section>
+        <div class="label row">图层 <span class="hint">点名字设为橡皮的当前层</span></div>
+        <div id="layers" class="layers"></div>
+        <button id="btnRefImg" class="wide">导入参考图到「参考」层</button>
+      </section>
+    </aside>
+  </div>
+
+  <footer class="strip-wrap">
+    <div class="strip-bar">
+      <span id="stripInfo"></span>
+      <div class="spacer"></div>
+      <button id="btnMoveL" class="small" title="把这一格往前挪">◀ 前移</button>
+      <button id="btnMoveR" class="small" title="把这一格往后挪">后移 ▶</button>
+      <span class="sep"></span>
+      <button id="btnTimeScale" class="small" title="格子宽度按时长显示">按时长</button>
+      <button id="btnDelBoard" class="small" title="删除这一格">删除</button>
+      <button id="btnDupBoard" class="small" title="复制这一格">复制</button>
+      <button id="btnNewBoard" class="small primary" title="在这一格后面加空白格">＋ 新格</button>
+    </div>
+    <div id="strip" class="strip"></div>
+  </footer>
+</div>
+
+<!-- 播放 -->
+<div id="player" class="player hidden">
+  <div class="pl-stage"><img id="plImg" alt=""><div id="plCap" class="pl-cap"></div></div>
+  <div class="pl-bar">
+    <button id="plPrev" class="icon-btn light" title="上一格"></button>
+    <button id="plToggle" class="icon-btn light" title="播放/暂停"></button>
+    <button id="plNext" class="icon-btn light" title="下一格"></button>
+    <div id="plTrack" class="pl-track"><div id="plHead" class="pl-head"></div></div>
+    <span id="plTime" class="pl-time"></span>
+    <button id="plLoop" class="small dark">循环</button>
+    <button id="plSubs" class="small dark">字幕</button>
+    <button id="plClose" class="small dark">关闭</button>
+  </div>
+</div>
+
+<div id="modal" class="modal hidden"></div>
+<div id="busy" class="modal hidden"><div class="dialog busy"><div class="spinner"></div><div id="busyText"></div><button id="busyCancel" class="hidden">取消</button></div></div>
+<div id="toast" class="toast"></div>
+<input type="file" id="fileZip" accept=".zip,application/zip" hidden>
+<input type="file" id="fileImg" accept="image/*" hidden>
+
+<script type="module" src="app.js?v=1"></script>
+</body>
+</html>
