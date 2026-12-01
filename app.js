@@ -531,21 +531,36 @@ function moveGesture() {
   applyView();
 }
 
+// 防手掌误触：用过笔以后，笔刚落下/刚抬起/正在悬停时碰到的触点、接触面很大的触点，都当成手掌忽略
+let lastPenAt = 0;
+const palms = new Set();
+const penOnly = () => settings.penSeen && !settings.fingerDraw;
+
 stage.addEventListener('pointerdown', e => {
   if (!P) return;
-  if (e.pointerType === 'pen' && !settings.penSeen) { settings.penSeen = true; saveSettings(); }
   const isTouch = e.pointerType === 'touch';
+  if (e.pointerType === 'pen') {
+    lastPenAt = performance.now();
+    if (!settings.penSeen) { settings.penSeen = true; saveSettings(); }
+    // 笔落下时屏幕上已有的触点都是手掌
+    for (const id of touches.keys()) palms.add(id);
+    touches.clear(); gesture = null;
+  }
+  if (isTouch && penOnly() && ((stroke && stroke.ptype !== 'touch') || performance.now() - lastPenAt < 600 || (e.width || 0) > 45)) {
+    palms.add(e.pointerId); return;
+  }
   if (isTouch) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
   if (stroke) {
-    // 画画时又来一根手指：如果是手指在画，转为手势；如果是笔在画，当成手掌忽略
+    // 手指在画时又来一根手指：转为手势
     if (isTouch && stroke.ptype === 'touch') { cancelStroke(); startGesture(); }
     return;
   }
   if (isTouch) {
-    const fingerCanDraw = settings.fingerDraw || !settings.penSeen;
     if (gesture) { baselineGesture(); return; }
-    if (touches.size >= 2 || !fingerCanDraw) { startGesture(); return; }
+    if (touches.size >= 2) { startGesture(); return; }
+    // 只用笔画画时，单根手指不做任何事（避免手掌拖动画布）；要移动/缩放请用两指
+    if (penOnly()) return;
   }
   if (e.pointerType === 'mouse' && (e.button === 1 || e.button === 2 || spaceDown)) {
     mousePan = { x: e.clientX, y: e.clientY, v0: { ...view } }; stage.setPointerCapture(e.pointerId); return;
@@ -557,6 +572,7 @@ stage.addEventListener('pointerdown', e => {
 });
 
 stage.addEventListener('pointermove', e => {
+  if (e.pointerType === 'pen') lastPenAt = performance.now(); // 包括笔悬停
   if (e.pointerType === 'touch' && touches.has(e.pointerId)) {
     touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (gesture) { moveGesture(); return; }
@@ -571,6 +587,8 @@ stage.addEventListener('pointermove', e => {
 });
 
 function pointerEnd(e) {
+  if (e.pointerType === 'pen') lastPenAt = performance.now();
+  if (palms.delete(e.pointerId)) return;
   if (e.pointerType === 'touch') {
     touches.delete(e.pointerId);
     if (gesture) {
@@ -1273,7 +1291,7 @@ async function openSettings() {
       row('播放和视频显示台词字幕', null, chk('subtitles')),
       row('新格子默认时长', null, defSel),
       row('帧率', '只影响帧数显示和导出', fpsSel),
-      row('手势', '两指轻点 = 撤销，三指轻点 = 重做，两指捏合 = 缩放/移动', h('span')),
+      row('手势', '两指捏合/拖动 = 缩放和移动画布，两指轻点 = 撤销，三指轻点 = 重做。只用笔画画时，单根手指和手掌不会动画布', h('span')),
       row('存储', est || '数据存在本机浏览器', h('span'))),
     buttons: [{ label: '完成', value: null, primary: true }],
   });
