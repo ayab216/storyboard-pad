@@ -49,6 +49,12 @@ export async function putBlobs(entries) {
   for (const [k, v] of entries) s.put(v, k);
   return done(t);
 }
+export async function deleteBlobs(keys) {
+  if (!keys.length) return;
+  const [t, s] = await store('blobs', 'readwrite');
+  for (const k of keys) s.delete(k);
+  return done(t);
+}
 export async function deletePrefix(prefix) {
   const [t, s] = await store('blobs', 'readwrite');
   s.delete(IDBKeyRange.bound(prefix, prefix + '￿'));

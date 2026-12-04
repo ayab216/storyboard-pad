@@ -1,5 +1,7 @@
 import * as db from './db.js';
 import { makeZip, readZip } from './zip.js';
+import { readPSD, writePSD } from './psd.js';
+import { floodMask, dilate, colorToAlpha } from './imgops.js';
 
 /* ================= 小工具 ================= */
 const $ = (s, el = document) => el.querySelector(s);
@@ -50,6 +52,15 @@ const ICON = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>',
   more: '<circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/>',
+  marker: '<path d="M14 4l6 6-8 8H6v-6z"/><path d="M6 18l-2 2"/><path d="M11 7l6 6"/>',
+  air: '<circle cx="12" cy="12" r="3" fill="currentColor"/><circle cx="12" cy="12" r="6.5" stroke-dasharray="1.5 2.5"/><circle cx="12" cy="12" r="9.5" stroke-dasharray="1 3.5" stroke-opacity=".6"/>',
+  fill: '<path d="M5 11l7-7 7 7-7 7z"/><path d="M5 11h14"/><path d="M20 15s2 2.5 2 3.5a2 2 0 0 1-4 0c0-1 2-3.5 2-3.5z" fill="currentColor"/>',
+  lasso: '<path d="M12 4c5 0 8 2.5 8 5.5S16 15 12 15s-8-2.5-8-5.5S7 4 12 4z" fill="currentColor" fill-opacity=".3"/><path d="M7 14c-1 2 0 4 2 4s2 2 1 3"/>',
+  select: '<path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4" /><path d="M11 4h2M11 20h2M4 11v2M20 11v2"/>',
+  picker: '<path d="M14 6l4 4"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L17 9l-2-2z" fill="currentColor"/><path d="M15 8l-9 9-2 3 3-2 9-9"/>',
+  camera: '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/>',
+  guides: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M9 5v14M15 5v14M3 10h18M3 14h18" stroke-opacity=".55"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
 };
 const icon = name => h('span', { html: SVG(ICON[name]), style: { display: 'contents' } });
 function setIcon(el, name) { el.innerHTML = SVG(ICON[name]); }
@@ -122,20 +133,39 @@ const LAYERS = [
   { key: 'ink', name: '墨线' },
   { key: 'notes', name: '标注' },
 ];
-const LAYER_KEYS = LAYERS.map(l => l.key);
+const LAYER_KEYS = LAYERS.map(l => l.key); // Storyboarder 的六个固定层，也是导出时的六个"并入"目标
 const LAYER_NAME = Object.fromEntries(LAYERS.map(l => [l.key, l.name]));
+const BLENDS = [['normal', '正常'], ['multiply', '正片叠底'], ['screen', '滤色'], ['overlay', '叠加'], ['darken', '变暗'], ['lighten', '变亮'],
+  ['soft-light', '柔光'], ['hard-light', '强光'], ['color-dodge', '颜色减淡'], ['color-burn', '颜色加深'], ['difference', '差值'],
+  ['hue', '色相'], ['saturation', '饱和度'], ['color', '颜色'], ['luminosity', '明度']];
+const BLEND_NAME = Object.fromEntries(BLENDS);
+const gco = b => (!b || b === 'normal') ? 'source-over' : b;
+const SHOT_SIZES = ['大远景', '远景', '全景', '中景', '中近景', '近景', '特写', '大特写'];
+const CAM_MOVES = ['固定', '推', '拉', '摇', '移', '跟', '升', '降', '变焦', '手持', '环绕'];
 
+// kind：stroke = 普通画笔；air = 喷枪（柔边喷点）；fill = 填充桶；lasso = 套索填色；select = 选区；picker = 吸管；camera = 镜头标注
+// layer：这个工具"常用"的图层，开着「选工具时自动切图层」时会跳过去
 const DEFAULT_TOOLS = {
-  light:  { name: '淡铅笔', layer: 'reference', color: '#8fb8e3', size: 5,  opacity: 0.8,  min: 0.35, smooth: 0.3 },
-  pencil: { name: '铅笔',   layer: 'pencil',    color: '#2f2b28', size: 3.5, opacity: 0.85, min: 0.25, smooth: 0.3 },
-  pen:    { name: '钢笔',   layer: 'ink',       color: '#111111', size: 6,  opacity: 1,    min: 0.12, smooth: 0.5 },
-  brush:  { name: '笔刷',   layer: 'fill',      color: '#b9a48f', size: 40, opacity: 1,    min: 0.45, smooth: 0.35 },
-  tone:   { name: '明暗',   layer: 'tone',      color: '#3c3a38', size: 50, opacity: 0.25, min: 0.6,  smooth: 0.35 },
-  note:   { name: '标注',   layer: 'notes',     color: '#e0453a', size: 6,  opacity: 1,    min: 0.4,  smooth: 0.4 },
-  eraser: { name: '橡皮',   layer: null,        color: '#000000', size: 40, opacity: 1,    min: 0.6,  smooth: 0.2 },
+  light:  { name: '淡铅笔', kind: 'stroke', layer: 'reference', color: '#8fb8e3', size: 5,  opacity: 0.8,  min: 0.35, smooth: 0.3 },
+  pencil: { name: '铅笔',   kind: 'stroke', layer: 'pencil',    color: '#2f2b28', size: 3.5, opacity: 0.85, min: 0.25, smooth: 0.3 },
+  pen:    { name: '钢笔',   kind: 'stroke', layer: 'ink',       color: '#111111', size: 6,  opacity: 1,    min: 0.12, smooth: 0.5 },
+  marker: { name: '马克笔', kind: 'stroke', layer: 'tone',      color: '#8a847e', size: 18, opacity: 0.5,  min: 1,    smooth: 0.3 },
+  brush:  { name: '笔刷',   kind: 'stroke', layer: 'fill',      color: '#b9a48f', size: 40, opacity: 1,    min: 0.45, smooth: 0.35 },
+  air:    { name: '喷枪',   kind: 'air',    layer: 'tone',      color: '#3c3a38', size: 90, opacity: 0.6,  min: 0.5,  smooth: 0.3 },
+  tone:   { name: '明暗',   kind: 'stroke', layer: 'tone',      color: '#3c3a38', size: 50, opacity: 0.25, min: 0.6,  smooth: 0.35 },
+  note:   { name: '标注',   kind: 'stroke', layer: 'notes',     color: '#e0453a', size: 6,  opacity: 1,    min: 0.4,  smooth: 0.4 },
+  eraser: { name: '橡皮',   kind: 'stroke', layer: null,        color: '#000000', size: 40, opacity: 1,    min: 0.6,  smooth: 0.2 },
+  fill:   { name: '填充',   kind: 'fill',   layer: 'fill',      color: '#b9a48f', size: 1,  opacity: 1,    min: 1,    smooth: 0 },
+  lasso:  { name: '套索填色', kind: 'lasso', layer: 'fill',     color: '#b9a48f', size: 1,  opacity: 1,    min: 1,    smooth: 0 },
+  select: { name: '选区',   kind: 'select', layer: null,        color: '#000000', size: 1,  opacity: 1,    min: 1,    smooth: 0 },
+  picker: { name: '吸管',   kind: 'picker', layer: null,        color: '#000000', size: 1,  opacity: 1,    min: 1,    smooth: 0 },
+  camera: { name: '镜头',   kind: 'camera', layer: 'notes',     color: '#e0453a', size: 5,  opacity: 1,    min: 1,    smooth: 0 },
 };
-const TOOL_ORDER = ['light', 'pencil', 'pen', 'brush', 'tone', 'note', 'eraser'];
-const TOOL_KEYS = { 1: 'light', 2: 'pencil', 3: 'pen', 4: 'brush', 5: 'tone', 6: 'note', e: 'eraser', b: 'pencil', p: 'pen' };
+const TOOL_ORDER = ['light', 'pencil', 'pen', 'marker', 'brush', 'air', 'tone', 'note', 'eraser', 'fill', 'lasso', 'select', 'picker', 'camera'];
+const TOOL_KEYS = { 1: 'light', 2: 'pencil', 3: 'pen', 4: 'brush', 5: 'tone', 6: 'note', e: 'eraser', b: 'pencil', p: 'pen', m: 'marker', a: 'air', g: 'fill', l: 'lasso', s: 'select', i: 'picker', c: 'camera' };
+const hasColor = id => !['eraser', 'select', 'picker'].includes(id);
+const hasSize = id => ['stroke', 'air', 'camera'].includes(tools[id].kind);
+const hasOpacity = id => id !== 'eraser' && !['select', 'picker'].includes(tools[id].kind);
 const PALETTE = ['#111111', '#2f2b28', '#4a4643', '#6f6a65', '#9a948e', '#c4beb7', '#e6e1db', '#ffffff',
   '#8fb8e3', '#3d7cc9', '#1f4e8c', '#6dbf73', '#2f8f6a', '#f4d35e', '#f0a23b', '#e0453a',
   '#b8402f', '#d98aa0', '#9b6bd1', '#b9a48f', '#8a6a4f', '#5c4433', '#f3dfd4', '#c0603a'];
@@ -158,9 +188,13 @@ const saveTools = () => localStorage.setItem('sbpad.tools', JSON.stringify(
   Object.fromEntries(Object.entries(tools).map(([id, t]) => [id, { size: t.size, color: t.color, opacity: t.opacity }]))));
 let toolId = TOOL_ORDER.includes(localStorage.getItem('sbpad.tool')) ? localStorage.getItem('sbpad.tool') : 'pencil';
 
+let lastDrawTool = ['picker', 'select', 'eraser'].includes(toolId) ? 'pencil' : toolId; // 吸管取完色回到这个工具
+
 const settings = Object.assign({
   fingerDraw: false, penSeen: false, eraseAll: false, onion: false, timeScale: false,
-  subtitles: true, loop: false, stabilizer: 1, recent: [],
+  subtitles: true, loop: false, stabilizer: 1, recent: [], swatches: [],
+  autoLayer: true, fillTol: 20, fillGrow: 2, fillAll: true, selMode: 'lasso', lassoErase: false, camMode: 'arrow', xfAll: false,
+  guides: { thirds: false, safe: false, center: false, scope: false },
 }, JSON.parse(localStorage.getItem('sbpad.settings') || '{}'));
 const saveSettings = () => localStorage.setItem('sbpad.settings', JSON.stringify(settings));
 
@@ -168,9 +202,12 @@ const saveSettings = () => localStorage.setItem('sbpad.settings', JSON.stringify
 let P = null;          // 当前项目
 let cur = 0;           // 当前格
 let W = 1600, H = 900; // 画布像素
-const layerCanvas = {}, layerCtx = {}, shadow = {};
-let strokeCanvas, strokeCtx, previewCanvas, previewCtx, onionCanvas, onionCtx;
+const layerCanvas = {}, layerCtx = {}, shadow = {}; // 按图层 id
+let canvasPool = [];
+let strokeCanvas, strokeCtx, previewCanvas, previewCtx, onionCanvas, onionCtx, uiCanvas, uiCtx;
 let activeLayer = 'pencil';
+let loadingBoard = false;
+let previewDirty = false;
 const dirty = new Set();
 const undoStacks = new Map();
 const thumbURL = new Map();
@@ -183,14 +220,38 @@ const thumbSize = ar => [Math.floor(60 * ar) * 2, 120];
 const dur = b => (b.duration != null && isFinite(b.duration)) ? Number(b.duration) : Number(P.defaultBoardTiming || 2000);
 const defaultLayerUI = () => Object.fromEntries(LAYER_KEYS.map(k => [k, { visible: true, opacity: 1 }]));
 
+/* ---------- 图层栈 ----------
+   每一格有自己的图层栈 b.stack = [{ id, name, sb, visible, opacity, blend }]，从下到上。
+   六个固定层的 id 就是 reference/fill/…（和旧版本、Storyboarder 对得上），自己新建的层 id 是 L + 随机码。
+   sb = 导出 Storyboarder 时并入哪个固定层。图层像素存在 IndexedDB 的 `项目/格/图层id`。 */
+const defaultStack = ui => LAYERS.map(l => ({ id: l.key, name: l.name, sb: l.key, visible: ui?.[l.key]?.visible ?? true, opacity: ui?.[l.key]?.opacity ?? 1, blend: 'normal' }));
+function ensureStack(b, ui = P?.layerUI) {
+  if (!Array.isArray(b.stack) || !b.stack.length) b.stack = defaultStack(ui);
+  for (const L of b.stack) { L.blend ||= 'normal'; L.sb ||= 'reference'; if (L.opacity == null) L.opacity = 1; if (L.visible == null) L.visible = true; }
+  return b.stack;
+}
+const curStack = () => P.boards[cur].stack;
+const layerOf = id => curStack().find(L => L.id === id);
+const layerName = id => layerOf(id)?.name || LAYER_NAME[id] || id;
+function newLayerId(stack) { let id; do id = 'L' + uid5(); while (stack.some(L => L.id === id)); return id; }
+// 新格子沿用当前格的图层结构（名字、顺序、透明度），内容是空的
+const templateStack = stack => stack.map(L => ({ ...L }));
+function pickActive(stack) {
+  const home = tools[toolId]?.layer;
+  if (home && stack.some(L => L.id === home)) return home;
+  if (stack.some(L => L.id === 'pencil')) return 'pencil';
+  return stack[stack.length - 1]?.id;
+}
+
 function uid5() {
   const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   let s = ''; for (let i = 0; i < 5; i++) s += c[Math.floor(Math.random() * 36)];
   return s;
 }
 function newUid(boards) { let u; do u = uid5(); while (boards.some(b => b.uid === u)); return u; }
-function newBoard(boards, duration) {
-  return { uid: newUid(boards), newShot: false, duration, dialogue: '', action: '', notes: '', layers: {}, lastEdited: Date.now(), lineMileage: 0 };
+function newBoard(boards, duration, stack) {
+  return { uid: newUid(boards), newShot: false, duration, dialogue: '', action: '', notes: '', layers: {}, lastEdited: Date.now(), lineMileage: 0,
+    stack: stack ? templateStack(stack) : defaultStack() };
 }
 function shotLetter(i) { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }
 function computeShots(boards = P.boards) {
@@ -201,15 +262,19 @@ function startTime(i) { let t = 0; for (let j = 0; j < i; j++) t += dur(P.boards
 const totalTime = () => P.boards.reduce((s, b) => s + dur(b), 0);
 
 /* ================= 合成预览（缩略图 + 海报帧） ================= */
-async function makePreviews(sources, layerUI, w, hgt, ar) {
-  const pc = mkCanvas(w, hgt); const c = pc.getContext('2d');
-  c.fillStyle = '#fff'; c.fillRect(0, 0, w, hgt);
-  for (const k of LAYER_KEYS) {
-    const s = sources[k]; if (!s) continue;
-    c.globalAlpha = layerUI?.[k]?.opacity ?? 1;
+// 按图层栈合成（只算显示中的层）。white=false 时背景透明
+function compositeInto(c, sources, stack, w, hgt, white = true) {
+  if (white) { c.fillStyle = '#fff'; c.fillRect(0, 0, w, hgt); }
+  for (const L of stack) {
+    const s = sources[L.id]; if (!s || !L.visible) continue;
+    c.globalAlpha = L.opacity; c.globalCompositeOperation = gco(L.blend);
     c.drawImage(s, 0, 0, w, hgt);
   }
-  c.globalAlpha = 1;
+  c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+}
+async function makePreviews(sources, stack, w, hgt, ar) {
+  const pc = mkCanvas(w, hgt); const c = pc.getContext('2d');
+  compositeInto(c, sources, stack, w, hgt);
   const [tw, th] = thumbSize(ar);
   const tc = mkCanvas(tw, th); const tcx = tc.getContext('2d');
   tcx.imageSmoothingQuality = 'high'; tcx.drawImage(pc, 0, 0, tw, th);
@@ -229,9 +294,12 @@ let flushTimer = null;
 function setSaveState(t) { $('#saveState').textContent = t; }
 function markDirty(layers) {
   layers.forEach(k => dirty.add(k));
+  previewDirty = true;
   setSaveState('未保存');
   clearTimeout(flushTimer); flushTimer = setTimeout(flushBoard, 1200);
 }
+// 只是图层显示/透明度/混合模式/顺序变了：不用重存像素，只重做缩略图
+function markPreview() { previewDirty = true; metaDirty = true; markDirty([]); }
 function flushBoard() {
   clearTimeout(flushTimer);
   flushChain = flushChain.then(doFlush).catch(e => { console.error(e); toast('保存失败：' + e.message, 4000); setSaveState('保存失败'); });
@@ -239,19 +307,25 @@ function flushBoard() {
 }
 async function doFlush() {
   if (!P) return;
-  if (dirty.size) {
+  if (dirty.size || previewDirty) {
     const b = P.boards[cur]; const pid = P.id;
-    const layers = [...dirty]; dirty.clear();
+    const layers = [...dirty].filter(k => layerCanvas[k]); dirty.clear();
+    const changed = layers.length > 0;
+    previewDirty = false;
     setSaveState('保存中…');
     const puts = await Promise.all(layers.map(async k => [bk(pid, b.uid, k), await canvasToBlob(layerCanvas[k])]));
-    const { thumb, poster } = await makePreviews(layerCanvas, P.layerUI, W, H, P.aspectRatio);
+    const { thumb, poster } = await makePreviews(layerCanvas, b.stack, W, H, P.aspectRatio);
     puts.push([bk(pid, b.uid, 'thumb'), thumb], [bk(pid, b.uid, 'poster'), poster]);
     await db.putBlobs(puts);
-    b.lastEdited = Date.now(); metaDirty = true;
+    // 删掉的图层：把存着的像素也删了
+    const gone = Object.keys(b.layers || {}).filter(id => !b.stack.some(L => L.id === id));
+    if (gone.length) { gone.forEach(id => delete b.layers[id]); await db.deleteBlobs(gone.map(id => bk(pid, b.uid, id))); }
+    if (changed) b.lastEdited = Date.now();
+    metaDirty = true;
     setThumb(b.uid, thumb);
   }
   if (metaDirty) { metaDirty = false; P.updated = Date.now(); await db.putProject(P); }
-  if (!dirty.size) setSaveState('已保存');
+  if (!dirty.size && !previewDirty) setSaveState('已保存');
 }
 let metaTimer = null;
 function saveMetaSoon() { metaDirty = true; clearTimeout(metaTimer); metaTimer = setTimeout(flushBoard, 600); }
@@ -263,14 +337,32 @@ const paper = $('#paper');
 function buildPaper() {
   paper.innerHTML = '';
   paper.style.width = W + 'px'; paper.style.height = H + 'px';
-  for (const k of LAYER_KEYS) {
-    const c = mkCanvas(W, H, 'layer'); c.dataset.layer = k;
-    layerCanvas[k] = c; layerCtx[k] = c.getContext('2d'); shadow[k] = null;
-    paper.append(c);
-  }
+  for (const k of Object.keys(layerCanvas)) { delete layerCanvas[k]; delete layerCtx[k]; delete shadow[k]; }
+  canvasPool = [];
   onionCanvas = mkCanvas(W, H, 'onion'); onionCtx = onionCanvas.getContext('2d'); paper.append(onionCanvas);
+  uiCanvas = mkCanvas(W, H, 'ui'); uiCtx = uiCanvas.getContext('2d'); paper.append(uiCanvas);
   strokeCanvas = mkCanvas(W, H); strokeCtx = strokeCanvas.getContext('2d'); // 不放进页面，只在内存里用
   previewCanvas = mkCanvas(W, H); previewCtx = previewCanvas.getContext('2d');
+}
+// 让页面里的图层画布和图层栈一致。fresh = 换格子：全部清空重来；否则保留还在的层的内容（新建/删除/排序时用）
+function syncLayerCanvases(stack, fresh = false) {
+  const ids = new Set(stack.map(L => L.id));
+  for (const id of Object.keys(layerCanvas)) {
+    if (!fresh && ids.has(id)) continue;
+    canvasPool.push(layerCanvas[id]); layerCanvas[id].remove();
+    delete layerCanvas[id]; delete layerCtx[id]; delete shadow[id];
+  }
+  for (const L of stack) {
+    let c = layerCanvas[L.id];
+    if (!c) {
+      c = canvasPool.pop() || mkCanvas(W, H, 'layer');
+      const x = c.getContext('2d');
+      x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 1; x.globalCompositeOperation = 'source-over'; x.clearRect(0, 0, W, H);
+      layerCanvas[L.id] = c; layerCtx[L.id] = x;
+    }
+    c.dataset.layer = L.id;
+    paper.insertBefore(c, onionCanvas);
+  }
   applyLayerUI();
 }
 function getShadow(k) {
@@ -278,14 +370,16 @@ function getShadow(k) {
   return shadow[k];
 }
 function applyLayerUI() {
-  for (const k of LAYER_KEYS) {
-    const ui = P.layerUI[k];
-    layerCanvas[k].style.display = ui.visible ? '' : 'none';
-    layerCanvas[k].style.opacity = ui.opacity;
+  for (const L of curStack()) {
+    const c = layerCanvas[L.id]; if (!c) continue;
+    c.style.display = L.visible ? '' : 'none';
+    c.style.opacity = L.opacity;
+    c.style.mixBlendMode = L.blend === 'normal' ? '' : L.blend;
   }
 }
 function applyView() {
   paper.style.transform = `translate(${view.x}px,${view.y}px) scale(${view.s})` + (view.flip ? ` translate(${W}px,0) scale(-1,1)` : '');
+  drawOverlay();
 }
 function fitView() {
   const r = stage.getBoundingClientRect(); const pad = 20;
@@ -296,22 +390,29 @@ function fitView() {
 
 async function loadBoard(i) {
   const token = ++loadToken;
-  cur = clamp(i, 0, P.boards.length - 1);
-  const b = P.boards[cur];
-  highlightStrip(); renderPanel(); updateUndoButtons();
-  const blobs = await Promise.all(LAYER_KEYS.map(k => db.getBlob(bk(P.id, b.uid, k))));
-  const bmps = await Promise.all(blobs.map(bl => bl ? createImageBitmap(bl) : null));
-  if (token !== loadToken) { bmps.forEach(x => x && x.close()); return; }
-  LAYER_KEYS.forEach((k, j) => {
-    layerCtx[k].clearRect(0, 0, W, H);
-    if (bmps[j]) { layerCtx[k].drawImage(bmps[j], 0, 0, W, H); bmps[j].close(); }
-  });
-  await renderOnion();
-  if (P.lastBoard !== cur) { P.lastBoard = cur; saveMetaSoon(); }
+  loadingBoard = true;
+  try {
+    cur = clamp(i, 0, P.boards.length - 1);
+    const b = P.boards[cur]; const stack = ensureStack(b);
+    sel = null; xf = null; drag = null;
+    highlightStrip();
+    const blobs = await Promise.all(stack.map(L => db.getBlob(bk(P.id, b.uid, L.id))));
+    const bmps = await Promise.all(blobs.map(bl => bl ? createImageBitmap(bl).catch(() => null) : null));
+    if (token !== loadToken) { bmps.forEach(x => x && x.close()); return; }
+    syncLayerCanvases(stack, true);
+    stack.forEach((L, j) => { if (bmps[j]) { layerCtx[L.id].drawImage(bmps[j], 0, 0, W, H); bmps[j].close(); } });
+    if (!stack.some(L => L.id === activeLayer)) activeLayer = pickActive(stack);
+    renderPanel(); renderTools(); updateUndoButtons(); renderCtxbar();
+    await renderOnion();
+    drawOverlay();
+    if (P.lastBoard !== cur) { P.lastBoard = cur; saveMetaSoon(); }
+  } finally { if (token === loadToken) loadingBoard = false; }
 }
 async function gotoBoard(i) {
   if (!P || i < 0 || i >= P.boards.length) return;
   if (stroke) endStroke();
+  if (xf) commitTransform();
+  drag = null;
   await flushBoard();
   await loadBoard(i);
   scrollStripTo(cur);
@@ -328,6 +429,9 @@ async function renderOnion() {
 
 /* ================= 画笔 ================= */
 let stroke = null;
+let sel = null;   // 选区 { path: Path2D, pts, bbox: [x0,y0,x1,y1] }
+let xf = null;    // 正在变形
+let drag = null;  // 套索/选框/吸管/镜头/变形 的拖动过程
 
 function pressureWidth(e, tool) {
   let p = 1;
@@ -347,29 +451,32 @@ function grow(x, y, w) {
   if (x + r > b[2]) b[2] = x + r; if (y + r > b[3]) b[3] = y + r;
 }
 
+// 画在隐藏的层上时先把它打开，免得画了看不见
+function ensureVisible(id) {
+  const L = layerOf(id);
+  if (L && !L.visible) { L.visible = true; applyLayerUI(); renderLayers(); markPreview(); toast(`已打开「${L.name}」层`); }
+}
 function beginStroke(e) {
   const tool = tools[toolId];
   const isEraser = toolId === 'eraser';
   let targets;
   if (isEraser) {
-    targets = settings.eraseAll ? LAYER_KEYS.filter(k => P.layerUI[k].visible) : [activeLayer];
-    if (!targets.length) return;
+    targets = settings.eraseAll ? curStack().filter(L => L.visible).map(L => L.id) : [activeLayer];
   } else {
-    targets = [tool.layer];
-    if (activeLayer !== tool.layer) { activeLayer = tool.layer; renderLayers(); }
-    if (!P.layerUI[tool.layer].visible) {
-      P.layerUI[tool.layer].visible = true; applyLayerUI(); renderLayers(); saveMetaSoon();
-      toast(`已打开「${LAYER_NAME[tool.layer]}」层`);
-    }
+    targets = [activeLayer];
+    ensureVisible(activeLayer);
   }
+  targets = targets.filter(k => layerCtx[k]);
+  if (!targets.length) return;
   for (const k of targets) { const s = getShadow(k); s.ctx.clearRect(0, 0, W, H); s.ctx.drawImage(layerCanvas[k], 0, 0); }
   stroke = {
-    id: e.pointerId, ptype: e.pointerType, tool, isEraser, targets, events: 1, lastPressure: e.pressure || 0,
-    rect: paper.getBoundingClientRect(), bbox: [Infinity, Infinity, -Infinity, -Infinity], mileage: 0,
+    id: e.pointerId, ptype: e.pointerType, tool, isEraser, targets, layer: targets[0], events: 1, lastPressure: e.pressure || 0,
+    rect: paper.getBoundingClientRect(), bbox: [Infinity, Infinity, -Infinity, -Infinity], mileage: 0, airRest: 0,
   };
   if (isEraser) {
     for (const k of targets) {
       const c = layerCtx[k]; c.save();
+      if (sel) c.clip(sel.path);
       c.globalCompositeOperation = 'destination-out'; c.strokeStyle = c.fillStyle = '#000';
       c.lineCap = 'round'; c.lineJoin = 'round';
     }
@@ -383,19 +490,38 @@ function beginStroke(e) {
   }
   const p = toPaperPt(e, stroke.rect, tool);
   stroke.sm = { ...p }; stroke.last = p; stroke.mid = null;
-  for (const ctx of strokeTargets()) { ctx.beginPath(); ctx.arc(p.x, p.y, p.w / 2, 0, Math.PI * 2); ctx.fill(); }
+  if (tool.kind === 'air') dab(strokeCtx, p.x, p.y, p.w);
+  else for (const ctx of strokeTargets()) { ctx.beginPath(); ctx.arc(p.x, p.y, p.w / 2, 0, Math.PI * 2); ctx.fill(); }
   grow(p.x, p.y, p.w);
   schedulePreview();
+}
+
+// 喷枪：沿路径一个个盖柔边圆点，越描越浓
+let airSprite = null;
+function airSpriteFor(color) {
+  if (airSprite?.color === color) return airSprite.c;
+  const c = mkCanvas(128, 128); const x = c.getContext('2d');
+  const g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  const [r, gg, b] = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+  g.addColorStop(0, `rgba(${r},${gg},${b},0.16)`); g.addColorStop(0.5, `rgba(${r},${gg},${b},0.08)`); g.addColorStop(1, `rgba(${r},${gg},${b},0)`);
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  airSprite = { color, c };
+  return c;
+}
+function dab(ctx, x, y, w) {
+  const s = airSpriteFor(stroke.tool.color);
+  ctx.drawImage(s, x - w / 2, y - w / 2, w, w);
 }
 
 // 把"落笔前的图层 + 这一笔"合成回图层（只重画笔迹所在的矩形）
 // 画的过程中，笔迹最后一小段（中点→笔尖）先画在 previewCanvas 上临时显示，
 // 抬笔时正式画进 strokeCanvas，两者形状完全一样，所以抬笔那一下画面不会变
 function compositeStroke(s, r, src = strokeCanvas) {
-  const k = s.tool.layer, ctx = layerCtx[k];
+  const k = s.layer, ctx = layerCtx[k];
   ctx.save();
   ctx.clearRect(r.x, r.y, r.w, r.h);
   ctx.drawImage(shadow[k].c, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+  if (sel) ctx.clip(sel.path);
   ctx.globalAlpha = s.tool.opacity;
   ctx.drawImage(src, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
   ctx.restore();
@@ -407,7 +533,7 @@ function schedulePreview() {
     previewRaf = 0;
     const s = stroke;
     if (!s || s.isEraser) return;
-    if (!s.mid) { const r = strokeRect(s); if (r) compositeStroke(s, r); return; }
+    if (!s.mid || s.tool.kind === 'air') { const r = strokeRect(s); if (r) compositeStroke(s, r); return; }
     grow(s.last.x, s.last.y, s.last.w);
     const r = strokeRect(s); if (!r) return;
     previewCtx.clearRect(r.x, r.y, r.w, r.h);
@@ -419,6 +545,21 @@ function schedulePreview() {
 
 function curve(a, c, b, ctxs = strokeTargets()) {
   const len = Math.hypot(c.x - a.x, c.y - a.y) + Math.hypot(b.x - c.x, b.y - c.y);
+  if (stroke.tool.kind === 'air') {
+    // 按间距盖点，间距 = 笔刷直径的 12%
+    const n = Math.max(1, Math.ceil(len / 1));
+    let px = a.x, py = a.y;
+    for (let i = 1; i <= n; i++) {
+      const t = i / n, mt = 1 - t;
+      const x = mt * mt * a.x + 2 * mt * t * c.x + t * t * b.x;
+      const y = mt * mt * a.y + 2 * mt * t * c.y + t * t * b.y;
+      const w = a.w + (b.w - a.w) * t;
+      stroke.airRest += Math.hypot(x - px, y - py); px = x; py = y;
+      const gap = Math.max(1, w * 0.12);
+      if (stroke.airRest >= gap) { stroke.airRest = 0; dab(strokeCtx, x, y, w); grow(x, y, w); }
+    }
+    return;
+  }
   const n = Math.max(1, Math.ceil(len / 1.5));
   let px = a.x, py = a.y, pw = a.w;
   for (let i = 1; i <= n; i++) {
@@ -464,9 +605,9 @@ function endStroke() {
     for (const k of s.targets) layerCtx[k].restore();
   } else {
     cancelAnimationFrame(previewRaf); previewRaf = 0;
-    const dbg = settings.debugStroke && r ? layerCtx[s.tool.layer].getImageData(r.x, r.y, r.w, r.h) : null;
+    const dbg = settings.debugStroke && r ? layerCtx[s.layer].getImageData(r.x, r.y, r.w, r.h) : null;
     if (r) compositeStroke(s, r);
-    if (dbg) reportStrokeDiff(dbg, layerCtx[s.tool.layer].getImageData(r.x, r.y, r.w, r.h), s);
+    if (dbg) reportStrokeDiff(dbg, layerCtx[s.layer].getImageData(r.x, r.y, r.w, r.h), s);
     strokeCtx.clearRect(0, 0, W, H);
   }
   stroke = null;
@@ -477,7 +618,7 @@ function endStroke() {
     after: layerCtx[k].getImageData(r.x, r.y, r.w, r.h),
   })));
   const b = P.boards[cur];
-  if (!s.isEraser) b.layers[s.tool.layer] = true;
+  if (!s.isEraser) b.layers[s.layer] = true;
   b.lineMileage = (b.lineMileage || 0) + s.mileage;
   markDirty(s.targets);
 }
@@ -502,8 +643,8 @@ function cancelStroke() {
     }
   } else {
     cancelAnimationFrame(previewRaf); previewRaf = 0;
-    const c = layerCtx[s.tool.layer];
-    c.clearRect(0, 0, W, H); c.drawImage(shadow[s.tool.layer].c, 0, 0);
+    const c = layerCtx[s.layer];
+    c.clearRect(0, 0, W, H); c.drawImage(shadow[s.layer].c, 0, 0);
     strokeCtx.clearRect(0, 0, W, H);
   }
   stroke = null;
@@ -511,26 +652,50 @@ function cancelStroke() {
 
 /* ================= 撤销 ================= */
 function stackFor(uid) { let s = undoStacks.get(uid); if (!s) { s = { u: [], r: [] }; undoStacks.set(uid, s); } return s; }
+// 撤销记录有两种：像素改动 [{ layer, x, y, before, after }]，和图层结构改动 { struct, stackBefore, stackAfter, pxBefore, pxAfter }
+const itemBytes = it => it.struct
+  ? [...Object.values(it.pxBefore), ...Object.values(it.pxAfter)].reduce((a, d) => a + d.data.length, 0)
+  : it.reduce((a, i) => a + i.before.data.length * 2, 0);
 function pushUndo(items) {
   const st = stackFor(P.boards[cur].uid);
   st.u.push(items); st.r.length = 0;
-  const bytes = () => st.u.reduce((s, it) => s + it.reduce((a, i) => a + i.before.data.length * 2, 0), 0);
+  const bytes = () => st.u.reduce((s, it) => s + itemBytes(it), 0);
   while (st.u.length > 60 || (st.u.length > 1 && bytes() > 150e6)) st.u.shift();
   updateUndoButtons();
 }
+function applyPixels(it, which) {
+  const ids = [];
+  for (const i of it) if (layerCtx[i.layer]) { layerCtx[i.layer].putImageData(i[which], i.x, i.y); ids.push(i.layer); }
+  markDirty(ids);
+}
+// 把图层栈换成 stack，并把 px 里的像素放回去
+function applyStack(stack, px) {
+  const b = P.boards[cur];
+  b.stack = structuredClone(stack);
+  syncLayerCanvases(b.stack);
+  const ids = Object.keys(px).filter(id => layerCtx[id]);
+  for (const id of ids) { layerCtx[id].putImageData(px[id], 0, 0); b.layers[id] = true; }
+  if (!b.stack.some(L => L.id === activeLayer)) activeLayer = pickActive(b.stack);
+  markDirty(ids); markPreview(); renderLayers(); renderTools();
+}
+// 图层结构改动：先记下改之前的栈，改完调用这个
+function pushStruct(stackBefore, pxBefore = {}, pxAfter = {}) {
+  pushUndo({ struct: true, stackBefore, stackAfter: structuredClone(curStack()), pxBefore, pxAfter });
+}
 function undo() {
-  if (!P || stroke) return;
+  if (!P || stroke || drag) return;
+  if (xf) { cancelTransform(); return; }
   const st = stackFor(P.boards[cur].uid); const it = st.u.pop();
   if (!it) { toast('没有可以撤销的了'); return; }
-  for (const i of it) layerCtx[i.layer].putImageData(i.before, i.x, i.y);
-  st.r.push(it); markDirty(it.map(i => i.layer)); updateUndoButtons();
+  if (it.struct) applyStack(it.stackBefore, it.pxBefore); else applyPixels(it, 'before');
+  st.r.push(it); updateUndoButtons();
 }
 function redo() {
-  if (!P || stroke) return;
+  if (!P || stroke || drag || xf) return;
   const st = stackFor(P.boards[cur].uid); const it = st.r.pop();
   if (!it) { toast('没有可以重做的了'); return; }
-  for (const i of it) layerCtx[i.layer].putImageData(i.after, i.x, i.y);
-  st.u.push(it); markDirty(it.map(i => i.layer)); updateUndoButtons();
+  if (it.struct) applyStack(it.stackAfter, it.pxAfter); else applyPixels(it, 'after');
+  st.u.push(it); updateUndoButtons();
 }
 function updateUndoButtons() {
   if (!P) return;
@@ -544,6 +709,18 @@ function wholeLayerEdit(k, fn) {
   const after = layerCtx[k].getImageData(0, 0, W, H);
   pushUndo([{ layer: k, x: 0, y: 0, before, after }]);
   markDirty([k]);
+}
+// 只改一块矩形的操作（填色、套索、镜头标注……），r = [x0,y0,x1,y1]
+function rectEdit(ids, r, fn) {
+  const x = clamp(Math.floor(r[0]), 0, W), y = clamp(Math.floor(r[1]), 0, H);
+  const w = clamp(Math.ceil(r[2]), 0, W) - x, hh = clamp(Math.ceil(r[3]), 0, H) - y;
+  if (w <= 0 || hh <= 0) return false;
+  const befores = ids.map(k => layerCtx[k].getImageData(x, y, w, hh));
+  for (const k of ids) { const c = layerCtx[k]; c.save(); fn(c, k); c.restore(); }
+  pushUndo(ids.map((k, j) => ({ layer: k, x, y, before: befores[j], after: layerCtx[k].getImageData(x, y, w, hh) })));
+  const b = P.boards[cur]; ids.forEach(k => { b.layers[k] = true; });
+  markDirty(ids);
+  return true;
 }
 
 /* ================= 触控 / 笔 输入 ================= */
@@ -580,7 +757,8 @@ const palms = new Set();
 const penOnly = () => settings.penSeen && !settings.fingerDraw;
 
 stage.addEventListener('pointerdown', e => {
-  if (!P) return;
+  if (!P || loadingBoard) return;
+  if (e.target.closest('#ctxbar')) return;
   const isTouch = e.pointerType === 'touch';
   if (e.pointerType === 'pen') {
     lastPenAt = performance.now();
@@ -589,14 +767,15 @@ stage.addEventListener('pointerdown', e => {
     for (const id of touches.keys()) palms.add(id);
     touches.clear(); gesture = null;
   }
-  if (isTouch && penOnly() && ((stroke && stroke.ptype !== 'touch') || performance.now() - lastPenAt < 600 || (e.width || 0) > 45)) {
+  const act = stroke || drag;
+  if (isTouch && penOnly() && ((act && act.ptype !== 'touch') || performance.now() - lastPenAt < 600 || (e.width || 0) > 45)) {
     palms.add(e.pointerId); return;
   }
   if (isTouch) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-  if (stroke) {
+  if (act) {
     // 手指在画时又来一根手指：转为手势
-    if (isTouch && stroke.ptype === 'touch') { cancelStroke(); startGesture(); }
+    if (isTouch && act.ptype === 'touch') { if (stroke) cancelStroke(); else cancelDrag(); startGesture(); }
     return;
   }
   if (isTouch) {
@@ -611,7 +790,9 @@ stage.addEventListener('pointerdown', e => {
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (e.pointerType === 'pen' && gesture) { gesture = null; touches.clear(); }
   try { stage.setPointerCapture(e.pointerId); } catch { /* 指针已失效 */ }
-  beginStroke(e);
+  const kind = tools[toolId].kind;
+  if (kind === 'stroke' || kind === 'air') beginStroke(e);
+  else beginDrag(e, kind);
 });
 
 stage.addEventListener('pointermove', e => {
@@ -631,6 +812,7 @@ stage.addEventListener('pointermove', e => {
     }
     schedulePreview();
   }
+  if (drag && e.pointerId === drag.id) moveDrag(e);
 });
 
 function pointerEnd(e) {
@@ -651,6 +833,9 @@ function pointerEnd(e) {
   if (stroke && e.pointerId === stroke.id) {
     if (e.type === 'pointerup' || stroke.ptype !== 'touch') endStroke(); else cancelStroke();
   }
+  if (drag && e.pointerId === drag.id) {
+    if (e.type === 'pointerup' || drag.ptype !== 'touch') endDrag(e); else cancelDrag();
+  }
 }
 stage.addEventListener('pointerup', pointerEnd);
 stage.addEventListener('pointercancel', pointerEnd);
@@ -667,53 +852,473 @@ stage.addEventListener('wheel', e => {
   applyView();
 }, { passive: false });
 
+/* ================= 填充 / 套索 / 选区 / 变形 / 吸管 / 镜头 ================= */
+function paperPt(e, rect = paper.getBoundingClientRect()) {
+  let x = (e.clientX - rect.left) / rect.width * W;
+  const y = (e.clientY - rect.top) / rect.height * H;
+  if (view.flip) x = W - x;
+  return { x, y };
+}
+const hexRGB = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+const toHex = (r, g, b) => '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+function polyPath(pts, close = true) {
+  const p = new Path2D();
+  pts.forEach((q, i) => i ? p.lineTo(q.x, q.y) : p.moveTo(q.x, q.y));
+  if (close) p.closePath();
+  return p;
+}
+function ptsBox(pts, pad = 0) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of pts) { x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y); }
+  return [Math.max(0, x0 - pad), Math.max(0, y0 - pad), Math.min(W, x1 + pad), Math.min(H, y1 + pad)];
+}
+const polyArea = pts => Math.abs(pts.reduce((s, q, i) => { const r = pts[(i + 1) % pts.length]; return s + q.x * r.y - r.x * q.y; }, 0)) / 2;
+function compositeCanvas(white = true) {
+  const c = mkCanvas(W, H); compositeInto(c.getContext('2d'), layerCanvas, curStack(), W, H, white); return c;
+}
+
+function beginDrag(e, kind) {
+  const rect = paper.getBoundingClientRect();
+  const p = paperPt(e, rect);
+  const base = { id: e.pointerId, ptype: e.pointerType, rect, kind, p0: p, p };
+  if (kind === 'fill') { doFill(p); return; }
+  if (kind === 'picker') {
+    drag = { ...base, comp: compositeCanvas().getContext('2d').getImageData(0, 0, W, H).data };
+    pickAt(p); drawOverlay(); return;
+  }
+  if (kind === 'lasso') { drag = { ...base, pts: [p] }; drawOverlay(); return; }
+  if (kind === 'camera') { drag = base; drawOverlay(); return; }
+  if (kind === 'select') {
+    if (xf) {
+      const hit = xfHit(p);
+      if (!hit) { commitTransform(); return; }
+      drag = { ...base, kind: 'xf', hit, s0: { tx: xf.tx, ty: xf.ty, sx: xf.sx, sy: xf.sy, rot: xf.rot } };
+      return;
+    }
+    drag = { ...base, pts: [p], mode: settings.selMode }; drawOverlay();
+  }
+}
+function moveDrag(e) {
+  const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  for (const ev of (evs.length ? evs : [e])) {
+    const p = paperPt(ev, drag.rect); drag.p = p;
+    if (drag.pts) { const l = drag.pts[drag.pts.length - 1]; if (Math.hypot(p.x - l.x, p.y - l.y) > 2) drag.pts.push(p); }
+  }
+  if (drag.kind === 'picker') pickAt(drag.p);
+  if (drag.kind === 'xf') { updateXf(drag.p); return; }
+  scheduleOverlay();
+}
+function endDrag() {
+  const d = drag; drag = null;
+  if (d.kind === 'picker') finishPick(d);
+  else if (d.kind === 'lasso') { d.pts.push(d.p); lassoFill(d.pts); }
+  else if (d.kind === 'camera') drawCam(d.p0, d.p);
+  else if (d.kind === 'select') finishSelection(d);
+  else if (d.kind === 'xf') renderXf();
+  drawOverlay(); renderCtxbar();
+}
+function cancelDrag() {
+  const d = drag; drag = null;
+  if (d?.kind === 'xf') { Object.assign(xf, d.s0); renderXf(); }
+  drawOverlay();
+}
+
+// 填充桶
+function doFill(p) {
+  const id = activeLayer; if (!layerCtx[id]) return;
+  const x = Math.floor(p.x), y = Math.floor(p.y);
+  if (x < 0 || y < 0 || x >= W || y >= H) return;
+  ensureVisible(id);
+  const ref = settings.fillAll ? compositeCanvas(false).getContext('2d').getImageData(0, 0, W, H) : layerCtx[id].getImageData(0, 0, W, H);
+  const res = floodMask(ref.data, W, H, x, y, settings.fillTol);
+  if (!res) return;
+  const core = res.mask.slice();
+  const box = dilate(res.mask, W, H, settings.fillGrow, res.bbox);
+  const [x0, y0, x1, y1] = box; const bw = x1 - x0, bh = y1 - y0;
+  const t = tools.fill; const [r, g, b] = hexRGB(t.color);
+  // 区域本身盖在上面；扩出去的那一圈垫在已有像素下面，这样填在线稿同一层时也不会盖掉线条
+  const inner = new ImageData(bw, bh), ring = new ImageData(bw, bh);
+  for (let yy = 0; yy < bh; yy++) {
+    const mrow = (y0 + yy) * W + x0, drow = yy * bw * 4;
+    for (let xx = 0; xx < bw; xx++) {
+      if (!res.mask[mrow + xx]) continue;
+      const d = core[mrow + xx] ? inner.data : ring.data, i = drow + xx * 4;
+      d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255;
+    }
+  }
+  const tIn = mkCanvas(bw, bh); tIn.getContext('2d').putImageData(inner, 0, 0);
+  const tRing = mkCanvas(bw, bh); tRing.getContext('2d').putImageData(ring, 0, 0);
+  rectEdit([id], box, c => {
+    if (sel) c.clip(sel.path);
+    c.globalAlpha = t.opacity; c.drawImage(tIn, x0, y0);
+    c.globalCompositeOperation = 'destination-over'; c.drawImage(tRing, x0, y0);
+  });
+}
+
+// 套索填色 / 套索擦除
+function lassoFill(pts) {
+  if (pts.length < 3 || polyArea(pts) < 4) return;
+  const id = activeLayer; if (!layerCtx[id]) return;
+  const t = tools.lasso; const path = polyPath(pts);
+  if (!settings.lassoErase) ensureVisible(id);
+  rectEdit([id], ptsBox(pts, 2), c => {
+    if (sel) c.clip(sel.path);
+    if (settings.lassoErase) { c.globalCompositeOperation = 'destination-out'; c.fillStyle = '#000'; }
+    else { c.fillStyle = t.color; c.globalAlpha = t.opacity; }
+    c.fill(path);
+  });
+}
+
+// 吸管
+function pickAt(p) {
+  const x = clamp(Math.floor(p.x), 0, W - 1), y = clamp(Math.floor(p.y), 0, H - 1), i = (y * W + x) * 4;
+  drag.color = toHex(drag.comp[i], drag.comp[i + 1], drag.comp[i + 2]);
+}
+function finishPick(d) {
+  if (!d.color) return;
+  const tid = lastDrawTool; tools[tid].color = d.color; saveTools();
+  settings.recent = [d.color, ...settings.recent.filter(x => x !== d.color)].slice(0, 8); saveSettings();
+  selectTool(tid);
+  toast(`已取色 ${d.color}，回到「${tools[tid].name}」`);
+}
+
+// 镜头标注：箭头 / 直线 / 画框
+function camShape(c, a, b, t, mode) {
+  c.strokeStyle = c.fillStyle = t.color; c.lineWidth = t.size; c.lineCap = 'round'; c.lineJoin = 'round';
+  if (mode === 'frame') {
+    c.strokeRect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+    return;
+  }
+  const ang = Math.atan2(b.y - a.y, b.x - a.x), len = Math.hypot(b.x - a.x, b.y - a.y);
+  const head = mode === 'arrow' ? Math.min(len * 0.6, Math.max(16, t.size * 4.5)) : 0;
+  c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x - Math.cos(ang) * head * 0.7, b.y - Math.sin(ang) * head * 0.7); c.stroke();
+  if (head) {
+    c.beginPath(); c.moveTo(b.x, b.y);
+    c.lineTo(b.x - Math.cos(ang - 0.42) * head, b.y - Math.sin(ang - 0.42) * head);
+    c.lineTo(b.x - Math.cos(ang + 0.42) * head, b.y - Math.sin(ang + 0.42) * head);
+    c.closePath(); c.fill();
+  }
+}
+function drawCam(a, b) {
+  if (Math.hypot(b.x - a.x, b.y - a.y) < 4) return;
+  const id = activeLayer; if (!layerCtx[id]) return;
+  ensureVisible(id);
+  const t = tools.camera;
+  rectEdit([id], ptsBox([a, b], t.size * 6 + 4), c => { if (sel) c.clip(sel.path); c.globalAlpha = t.opacity; camShape(c, a, b, t, settings.camMode); });
+}
+
+// 选区
+function finishSelection(d) {
+  let pts;
+  if (d.mode === 'rect') {
+    const a = d.p0, b = d.p;
+    pts = [{ x: a.x, y: a.y }, { x: b.x, y: a.y }, { x: b.x, y: b.y }, { x: a.x, y: b.y }];
+  } else { pts = d.pts; pts.push(d.p); }
+  if (pts.length < 3 || polyArea(pts) < 9) { clearSelection(); return; }
+  setSelection(pts);
+}
+function setSelection(pts) {
+  const bbox = ptsBox(pts);
+  if (bbox[2] - bbox[0] < 1 || bbox[3] - bbox[1] < 1) { clearSelection(); return; }
+  sel = { path: polyPath(pts), pts, bbox };
+  startAnts(); renderCtxbar(); drawOverlay();
+}
+function clearSelection() { sel = null; renderCtxbar(); drawOverlay(); }
+function selectionTargets() { return (settings.xfAll ? curStack().filter(L => L.visible).map(L => L.id) : [activeLayer]).filter(id => layerCtx[id]); }
+function fillSelection() {
+  if (!sel) return;
+  const id = activeLayer; if (!layerCtx[id]) return;
+  ensureVisible(id);
+  const t = tools[lastDrawTool];
+  rectEdit([id], sel.bbox, c => { c.fillStyle = t.color; c.globalAlpha = t.opacity; c.fill(sel.path); });
+}
+function clearSelectionPixels() {
+  if (!sel) return;
+  rectEdit(selectionTargets(), sel.bbox, c => { c.globalCompositeOperation = 'destination-out'; c.fillStyle = '#000'; c.fill(sel.path); });
+}
+function selectionToLayer() {
+  if (!sel || !layerCtx[activeLayer]) return;
+  const before = structuredClone(curStack());
+  const src = layerOf(activeLayer);
+  const nid = newLayerId(curStack());
+  curStack().splice(curStack().indexOf(src) + 1, 0, { ...src, id: nid, name: src.name + ' 副本', visible: true });
+  syncLayerCanvases(curStack());
+  const c = layerCtx[nid]; c.save(); c.clip(sel.path); c.drawImage(layerCanvas[activeLayer], 0, 0); c.restore();
+  pushStruct(before, {}, { [nid]: c.getImageData(0, 0, W, H) });
+  P.boards[cur].layers[nid] = true; activeLayer = nid;
+  markDirty([nid]); markPreview(); renderLayers(); renderTools();
+  toast('已复制到新图层');
+}
+
+// 变形：选区里的像素浮起来，可以移动、缩放、旋转、翻转
+function startTransform() {
+  if (!sel) return;
+  const ids = selectionTargets(); if (!ids.length) return;
+  const [x0, y0, x1, y1] = [Math.floor(sel.bbox[0]), Math.floor(sel.bbox[1]), Math.ceil(sel.bbox[2]), Math.ceil(sel.bbox[3])];
+  const bw = x1 - x0, bh = y1 - y0; if (bw < 1 || bh < 1) return;
+  const m = mkCanvas(bw, bh); const mc = m.getContext('2d'); mc.translate(-x0, -y0); mc.fill(sel.path);
+  const items = ids.map(id => {
+    const before = layerCtx[id].getImageData(0, 0, W, H);
+    const fl = mkCanvas(bw, bh); const fc = fl.getContext('2d');
+    fc.drawImage(layerCanvas[id], x0, y0, bw, bh, 0, 0, bw, bh);
+    fc.globalCompositeOperation = 'destination-in'; fc.drawImage(m, 0, 0);
+    const base = mkCanvas(W, H); const bc = base.getContext('2d');
+    bc.drawImage(layerCanvas[id], 0, 0);
+    bc.globalCompositeOperation = 'destination-out'; bc.drawImage(m, x0, y0);
+    return { id, before, fl, base };
+  });
+  xf = { items, x0, y0, bw, bh, cx: x0 + bw / 2, cy: y0 + bh / 2, tx: 0, ty: 0, sx: 1, sy: 1, rot: 0 };
+  renderXf(); renderCtxbar(); startAnts();
+}
+let xfRaf = 0;
+function renderXf() {
+  cancelAnimationFrame(xfRaf); xfRaf = 0;
+  if (!xf) return;
+  for (const it of xf.items) {
+    const c = layerCtx[it.id]; if (!c) continue;
+    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, W, H); c.drawImage(it.base, 0, 0);
+    c.translate(xf.cx + xf.tx, xf.cy + xf.ty); c.rotate(xf.rot); c.scale(xf.sx, xf.sy);
+    c.imageSmoothingQuality = 'high'; c.drawImage(it.fl, -xf.bw / 2, -xf.bh / 2);
+    c.restore();
+  }
+  drawOverlay();
+}
+const scheduleXf = () => { if (!xfRaf) xfRaf = requestAnimationFrame(() => { xfRaf = 0; renderXf(); }); };
+function xfToPaper(lx, ly, s = xf) {
+  const cx = xf.cx + s.tx, cy = xf.cy + s.ty, cs = Math.cos(s.rot), sn = Math.sin(s.rot);
+  const x = lx * s.sx, y = ly * s.sy;
+  return { x: cx + x * cs - y * sn, y: cy + x * sn + y * cs };
+}
+const unrotate = (dx, dy, rot) => ({ x: dx * Math.cos(rot) + dy * Math.sin(rot), y: -dx * Math.sin(rot) + dy * Math.cos(rot) });
+function xfHandles() {
+  const hw = xf.bw / 2, hh = xf.bh / 2, px = 1 / view.s;
+  const corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([x, y]) => xfToPaper(x, y));
+  const edges = [[0, -hh, 'y'], [hw, 0, 'x'], [0, hh, 'y'], [-hw, 0, 'x']].map(([x, y, axis]) => ({ ...xfToPaper(x, y), axis }));
+  const top = xfToPaper(0, -hh);
+  const up = { x: Math.sin(xf.rot) * Math.sign(xf.sy || 1), y: -Math.cos(xf.rot) * Math.sign(xf.sy || 1) };
+  const rot = { x: top.x + up.x * 38 * px, y: top.y + up.y * 38 * px };
+  return { corners, edges, top, rot };
+}
+function xfHit(p) {
+  const r = 24 / view.s, near = q => Math.hypot(p.x - q.x, p.y - q.y) <= r;
+  const hd = xfHandles();
+  if (near(hd.rot)) return { op: 'rot' };
+  if (hd.corners.some(near)) return { op: 'corner' };
+  const e = hd.edges.find(near); if (e) return { op: 'edge', axis: e.axis };
+  const l = unrotate(p.x - (xf.cx + xf.tx), p.y - (xf.cy + xf.ty), xf.rot);
+  if (Math.abs(l.x) <= Math.abs(xf.bw / 2 * xf.sx) + r / 2 && Math.abs(l.y) <= Math.abs(xf.bh / 2 * xf.sy) + r / 2) return { op: 'move' };
+  return null;
+}
+function updateXf(p) {
+  const d = drag, s0 = d.s0, C = { x: xf.cx + s0.tx, y: xf.cy + s0.ty };
+  const op = d.hit.op;
+  if (op === 'move') { xf.tx = s0.tx + p.x - d.p0.x; xf.ty = s0.ty + p.y - d.p0.y; }
+  else if (op === 'rot') {
+    let r = s0.rot + Math.atan2(p.y - C.y, p.x - C.x) - Math.atan2(d.p0.y - C.y, d.p0.x - C.x);
+    const step = Math.PI / 12, snapped = Math.round(r / step) * step;
+    if (Math.abs(r - snapped) < 0.035) r = snapped; // 靠近 15° 的整数倍时吸附
+    xf.rot = r;
+  } else if (op === 'corner') {
+    const k = Math.hypot(p.x - C.x, p.y - C.y) / Math.max(1e-3, Math.hypot(d.p0.x - C.x, d.p0.y - C.y));
+    xf.sx = s0.sx * k; xf.sy = s0.sy * k;
+  } else if (op === 'edge') {
+    const l0 = unrotate(d.p0.x - C.x, d.p0.y - C.y, s0.rot), l1 = unrotate(p.x - C.x, p.y - C.y, s0.rot);
+    if (d.hit.axis === 'x' && Math.abs(l0.x) > 1) xf.sx = s0.sx * l1.x / l0.x;
+    if (d.hit.axis === 'y' && Math.abs(l0.y) > 1) xf.sy = s0.sy * l1.y / l0.y;
+  }
+  scheduleXf();
+}
+function commitTransform() {
+  if (!xf) return;
+  renderXf();
+  const t = xf; xf = null;
+  const moved = t.tx || t.ty || t.sx !== 1 || t.sy !== 1 || t.rot;
+  if (moved) {
+    pushUndo(t.items.filter(it => layerCtx[it.id]).map(it => ({ layer: it.id, x: 0, y: 0, before: it.before, after: layerCtx[it.id].getImageData(0, 0, W, H) })));
+    const b = P.boards[cur]; t.items.forEach(it => { b.layers[it.id] = true; });
+    markDirty(t.items.map(it => it.id));
+    // 选区跟着走
+    xf = t; const pts = sel ? sel.pts.map(q => xfToPaper(q.x - t.cx, q.y - t.cy)) : null; xf = null;
+    if (pts) setSelection(pts);
+  }
+  renderCtxbar(); drawOverlay();
+}
+function cancelTransform() {
+  if (!xf) return;
+  cancelAnimationFrame(xfRaf); xfRaf = 0;
+  for (const it of xf.items) if (layerCtx[it.id]) layerCtx[it.id].putImageData(it.before, 0, 0);
+  xf = null; renderCtxbar(); drawOverlay();
+}
+
+/* ---------- 覆盖层：参考线、选区蚂蚁线、拖动预览、变形框 ---------- */
+let overlayRaf = 0, antsTimer = 0, antsOff = 0;
+const scheduleOverlay = () => { if (!overlayRaf) overlayRaf = requestAnimationFrame(() => { overlayRaf = 0; drawOverlay(); }); };
+function startAnts() {
+  if (antsTimer) return;
+  antsTimer = setInterval(() => {
+    if (!sel && !xf) { clearInterval(antsTimer); antsTimer = 0; drawOverlay(); return; }
+    antsOff = (antsOff + 1) % 1000; drawOverlay();
+  }, 140);
+}
+function ants(c, path, px) {
+  c.save(); c.lineWidth = 1.4 * px;
+  c.setLineDash([]); c.strokeStyle = 'rgba(255,255,255,.95)'; c.stroke(path);
+  c.setLineDash([5 * px, 4 * px]); c.lineDashOffset = -antsOff * px; c.strokeStyle = '#222'; c.stroke(path);
+  c.restore();
+}
+function drawGuides(c, px) {
+  const g = settings.guides || {};
+  c.save(); c.lineWidth = 1.2 * px;
+  if (g.scope) {
+    c.fillStyle = 'rgba(20,16,12,.32)';
+    const target = W / H < 2.3 ? 2.39 : 16 / 9;
+    if (W / H < target) { const hh = W / target, m = (H - hh) / 2; c.fillRect(0, 0, W, m); c.fillRect(0, H - m, W, m); }
+    else { const ww = H * target, m = (W - ww) / 2; c.fillRect(0, 0, m, H); c.fillRect(W - m, 0, m, H); }
+  }
+  if (g.thirds) {
+    c.strokeStyle = 'rgba(61,124,201,.6)'; c.beginPath();
+    for (const f of [1 / 3, 2 / 3]) { c.moveTo(W * f, 0); c.lineTo(W * f, H); c.moveTo(0, H * f); c.lineTo(W, H * f); }
+    c.stroke();
+  }
+  if (g.safe) {
+    c.strokeStyle = 'rgba(224,69,58,.6)'; c.strokeRect(W * 0.05, H * 0.05, W * 0.9, H * 0.9);
+    c.setLineDash([8 * px, 6 * px]); c.strokeRect(W * 0.1, H * 0.1, W * 0.8, H * 0.8); c.setLineDash([]);
+  }
+  if (g.center) {
+    const s = Math.min(W, H) * 0.04; c.strokeStyle = 'rgba(224,69,58,.75)'; c.beginPath();
+    c.moveTo(W / 2 - s, H / 2); c.lineTo(W / 2 + s, H / 2); c.moveTo(W / 2, H / 2 - s); c.lineTo(W / 2, H / 2 + s); c.stroke();
+  }
+  c.restore();
+}
+function drawOverlay() {
+  if (!uiCtx || !P) return;
+  const c = uiCtx, px = 1 / view.s;
+  c.clearRect(0, 0, W, H);
+  drawGuides(c, px);
+  if (sel && !xf) ants(c, sel.path, px);
+  const d = drag;
+  if (d && d.pts && (d.kind === 'lasso' || d.mode === 'lasso')) {
+    const path = polyPath([...d.pts, d.p], d.kind === 'lasso');
+    if (d.kind === 'lasso' && !settings.lassoErase) { c.save(); c.globalAlpha = 0.35; c.fillStyle = tools.lasso.color; c.fill(path); c.restore(); }
+    ants(c, path, px);
+  } else if (d && d.kind === 'select' && d.mode === 'rect') {
+    const r = new Path2D(); r.rect(Math.min(d.p0.x, d.p.x), Math.min(d.p0.y, d.p.y), Math.abs(d.p.x - d.p0.x), Math.abs(d.p.y - d.p0.y)); ants(c, r, px);
+  } else if (d && d.kind === 'camera') {
+    c.save(); c.globalAlpha = 0.85; camShape(c, d.p0, d.p, tools.camera, settings.camMode); c.restore();
+  } else if (d && d.kind === 'picker' && d.color) {
+    c.save(); c.beginPath(); c.arc(d.p.x, d.p.y - 46 * px, 26 * px, 0, Math.PI * 2);
+    c.fillStyle = d.color; c.fill(); c.lineWidth = 4 * px; c.strokeStyle = '#fff'; c.stroke();
+    c.lineWidth = 1 * px; c.strokeStyle = 'rgba(0,0,0,.4)'; c.stroke(); c.restore();
+  }
+  if (xf) {
+    const hd = xfHandles();
+    c.save(); c.lineWidth = 1.5 * px; c.strokeStyle = '#c0603a';
+    c.beginPath(); hd.corners.forEach((q, i) => i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y)); c.closePath(); c.stroke();
+    c.beginPath(); c.moveTo(hd.top.x, hd.top.y); c.lineTo(hd.rot.x, hd.rot.y); c.stroke();
+    c.fillStyle = '#fff';
+    for (const q of [...hd.corners, ...hd.edges]) { c.beginPath(); c.rect(q.x - 6 * px, q.y - 6 * px, 12 * px, 12 * px); c.fill(); c.stroke(); }
+    c.beginPath(); c.arc(hd.rot.x, hd.rot.y, 8 * px, 0, Math.PI * 2); c.fillStyle = '#c0603a'; c.fill();
+    c.restore();
+  }
+}
+
+/* ---------- 画布上方的工具条（随工具变化） ---------- */
+function renderCtxbar() {
+  const bar = $('#ctxbar'); if (!bar || !P) return;
+  bar.innerHTML = '';
+  const kind = tools[toolId].kind;
+  const btn = (label, fn, cls = '') => h('button', { class: 'small ' + cls, onclick: fn }, label);
+  const hint = t => h('span', { class: 'hint' }, t);
+  const seg = (opts, val, set) => h('div', { class: 'seg' }, opts.map(([v, label]) => h('button', {
+    class: 'small' + (v === val ? ' on' : ''), onclick: () => { set(v); saveSettings(); renderCtxbar(); drawOverlay(); },
+  }, label)));
+  const items = [];
+  if (xf) {
+    items.push(hint('拖中间移动 · 拖角缩放 · 拖边拉伸 · 拖圆点旋转'),
+      btn('水平翻转', () => { xf.sx *= -1; renderXf(); }), btn('垂直翻转', () => { xf.sy *= -1; renderXf(); }),
+      btn('取消', cancelTransform), btn('完成', commitTransform, 'primary'));
+  } else if (kind === 'select') {
+    items.push(seg([['lasso', '套索'], ['rect', '矩形']], settings.selMode, v => { settings.selMode = v; }));
+    if (sel) {
+      items.push(h('span', { class: 'sep' }),
+        btn('变形', startTransform, 'primary'),
+        h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: settings.xfAll, onchange: e => { settings.xfAll = e.target.checked; saveSettings(); } }), '所有显示的层'),
+        h('button', { class: 'small', onclick: fillSelection }, h('i', { class: 'dot', style: { background: tools[lastDrawTool].color } }), '填色'),
+        btn('清除', clearSelectionPixels), btn('复制为新图层', selectionToLayer), btn('取消选区', clearSelection));
+    } else items.push(hint('圈出一块，然后移动、缩放、旋转，或者填色'));
+  } else if (kind === 'lasso') {
+    items.push(seg([[false, '填色'], [true, '擦除']], !!settings.lassoErase, v => { settings.lassoErase = v; }), hint('圈一圈，松手就填满（画在当前选中的层）'));
+  } else if (kind === 'fill') {
+    const tolLabel = h('b', null, settings.fillTol);
+    items.push(h('label', { class: 'rng' }, '容差', h('input', { type: 'range', min: 0, max: 80, value: settings.fillTol, oninput: e => { settings.fillTol = +e.target.value; tolLabel.textContent = e.target.value; saveSettings(); } }), tolLabel),
+      seg([[true, '按所有层的线'], [false, '只看当前层']], !!settings.fillAll, v => { settings.fillAll = v; }),
+      h('span', { class: 'lbl' }, '扩边'), seg([[0, '0'], [1, '1'], [2, '2'], [3, '3']], settings.fillGrow, v => { settings.fillGrow = v; }));
+  } else if (kind === 'camera') {
+    items.push(seg([['arrow', '箭头'], ['line', '直线'], ['frame', '画框']], settings.camMode, v => { settings.camMode = v; }), hint('拖动画出镜头运动 / 结束画框'));
+  } else if (kind === 'picker') {
+    items.push(hint(`点画面取色，松手后回到「${tools[lastDrawTool].name}」`));
+  }
+  if (!xf && sel && kind !== 'select') items.push(hint('只在选区里画'), btn('取消选区', clearSelection));
+  bar.append(...items);
+  bar.classList.toggle('hidden', !items.length);
+}
+
 /* ================= 工具栏 ================= */
 function selectTool(id) {
+  if (xf && id !== 'select') commitTransform();
   toolId = id; localStorage.setItem('sbpad.tool', id);
-  if (id !== 'eraser') activeLayer = tools[id].layer;
-  renderTools(); renderLayers();
+  if (hasColor(id) && id !== 'picker') lastDrawTool = id;
+  // 自动切到工具常用的层；但如果正选着自己建的层，就留在那里
+  const home = tools[id].layer;
+  if (P && settings.autoLayer && home && layerOf(home) && LAYER_KEYS.includes(activeLayer)) activeLayer = home;
+  renderTools(); renderLayers(); renderCtxbar(); drawOverlay();
 }
 const sizeFromSlider = v => Math.round(0.5 * Math.pow(400, v / 100) * 10) / 10;
 const sliderFromSize = s => Math.round(Math.log(s / 0.5) / Math.log(400) * 100);
 
 function renderTools() {
   const el = $('#tools'); el.innerHTML = '';
+  const grid = h('div', { class: 'tool-grid' });
   for (const id of TOOL_ORDER) {
     const t = tools[id];
-    const btn = h('button', { class: 'tool' + (id === toolId ? ' on' : ''), title: t.name, onclick: () => selectTool(id) },
-      icon(id), h('span', null, t.name));
-    el.append(btn);
+    grid.append(h('button', { class: 'tool' + (id === toolId ? ' on' : ''), title: t.name, onclick: () => selectTool(id) },
+      icon(id), h('span', null, t.name)));
   }
+  el.append(grid);
   const t = tools[toolId];
+  if (P) el.append(h('div', { class: 'cur-layer', title: '现在画在这个图层上（在右边图层面板里切换）' }, '画在', h('b', null, layerName(activeLayer))));
   if (toolId === 'eraser') {
     el.append(h('button', {
       class: 'erase-mode' + (settings.eraseAll ? ' on' : ''),
       title: '切换：只擦当前层 / 擦所有可见层',
       onclick: () => { settings.eraseAll = !settings.eraseAll; saveSettings(); renderTools(); },
-    }, settings.eraseAll ? '擦：全部层' : `擦：${LAYER_NAME[activeLayer]}层`));
-  } else {
+    }, settings.eraseAll ? '擦：全部层' : '擦：当前层'));
+  } else if (hasColor(toolId)) {
     el.append(h('button', { class: 'swatch-btn', title: '颜色', style: { background: t.color }, onclick: openColor }));
   }
+  if (!hasSize(toolId) && !hasOpacity(toolId)) return;
   const sizeLabel = h('b', null, String(t.size));
   const opLabel = h('b', null, Math.round(t.opacity * 100) + '%');
   el.append(h('div', { class: 'sliders' },
-    h('div', { class: 'vslider' }, sizeLabel,
+    hasSize(toolId) ? h('div', { class: 'vslider' }, sizeLabel,
       h('input', { type: 'range', min: 0, max: 100, value: sliderFromSize(t.size), oninput: e => { t.size = sizeFromSlider(+e.target.value); sizeLabel.textContent = t.size; saveTools(); } }),
-      '大小'),
-    toolId === 'eraser' ? null : h('div', { class: 'vslider' }, opLabel,
+      '大小') : null,
+    hasOpacity(toolId) ? h('div', { class: 'vslider' }, opLabel,
       h('input', { type: 'range', min: 5, max: 100, value: Math.round(t.opacity * 100), oninput: e => { t.opacity = +e.target.value / 100; opLabel.textContent = e.target.value + '%'; saveTools(); } }),
-      '浓度')));
+      '浓度') : null));
 }
 
 function openColor() {
   const t = tools[toolId];
   const pick = (c, close) => {
-    t.color = c; saveTools();
-    settings.recent = [c, ...settings.recent.filter(x => x !== c)].slice(0, 8); saveSettings();
-    renderTools(); close && close();
+    t.color = c.toLowerCase(); saveTools();
+    settings.recent = [t.color, ...settings.recent.filter(x => x !== t.color)].slice(0, 8); saveSettings();
+    renderTools(); renderCtxbar(); close && close();
   };
-  const grid = (list, close) => h('div', { class: 'palette' }, list.map(c => h('button', {
-    class: c.toLowerCase() === t.color.toLowerCase() ? 'on' : '', style: { background: c }, onclick: () => pick(c, close),
+  const grid = (list, close, removable) => h('div', { class: 'palette' }, list.map(c => h('button', {
+    class: c.toLowerCase() === t.color.toLowerCase() ? 'on' : '', style: { background: c }, title: removable ? '点选；长按删除' : c,
+    onclick: () => pick(c, close),
+    oncontextmenu: removable ? e => { e.preventDefault(); settings.swatches = settings.swatches.filter(x => x !== c); saveSettings(); close(); openColor(); } : null,
   })));
   dialog({
     title: `${t.name}的颜色`, buttons: [],
@@ -721,9 +1326,14 @@ function openColor() {
     onOpen: (box, close) => {
       const body = box.querySelector('div');
       body.append(grid(PALETTE, close));
+      if (settings.swatches.length) body.append(h('div', { class: 'label', style: { margin: '14px 0 6px' } }, '我的色板（长按删除）'), grid(settings.swatches, close, true));
       if (settings.recent.length) body.append(h('div', { class: 'label', style: { margin: '14px 0 6px' } }, '最近用过'), grid(settings.recent, close));
       const inp = h('input', { type: 'color', value: t.color });
-      body.append(h('div', { class: 'color-custom' }, inp, h('span', null, '自定义颜色'), h('div', { class: 'spacer' }),
+      const hex = h('input', { type: 'text', value: t.color, class: 'hex', maxlength: 7, oninput: e => { if (/^#[0-9a-f]{6}$/i.test(e.target.value)) inp.value = e.target.value; } });
+      inp.addEventListener('input', () => { hex.value = inp.value; });
+      body.append(h('div', { class: 'color-custom' }, inp, hex, h('div', { class: 'spacer' }),
+        h('button', { title: '从画面上取色', onclick: () => { close(); selectTool('picker'); } }, icon('picker')),
+        h('button', { title: '存进我的色板', onclick: () => { const c = inp.value.toLowerCase(); settings.swatches = [...settings.swatches.filter(x => x !== c), c].slice(-24); saveSettings(); close(); openColor(); } }, '＋色板'),
         h('button', { class: 'primary', onclick: () => pick(inp.value, close) }, '用这个')));
     },
   });
@@ -744,7 +1354,15 @@ function renderPanel() {
   for (const [id, f] of [['#bDialogue', 'dialogue'], ['#bAction', 'action'], ['#bNotes', 'notes']]) {
     if (document.activeElement !== $(id)) $(id).value = b[f] || '';
   }
+  for (const [id, f, list] of [['#bShotSize', 'shotSize', SHOT_SIZES], ['#bCamMove', 'camMove', CAM_MOVES]]) {
+    const s = $(id);
+    if (!s.options.length) s.append(h('option', { value: '' }, '—'), ...list.map(v => h('option', { value: v }, v)));
+    s.value = b[f] || '';
+  }
   renderLayers();
+}
+for (const [id, f] of [['#bShotSize', 'shotSize'], ['#bCamMove', 'camMove']]) {
+  $(id).addEventListener('change', e => { P.boards[cur][f] = e.target.value; saveMetaSoon(); renderStrip(); });
 }
 function setDuration(ms) {
   const b = P.boards[cur];
@@ -759,29 +1377,177 @@ for (const [id, f] of [['#bDialogue', 'dialogue'], ['#bAction', 'action'], ['#bN
   $(id).addEventListener('input', e => { P.boards[cur][f] = e.target.value; saveMetaSoon(); });
 }
 
+function setActiveLayer(id) {
+  if (xf) commitTransform();
+  activeLayer = id; renderLayers(); renderTools();
+}
 function renderLayers() {
   if (!P) return;
   const el = $('#layers'); el.innerHTML = '';
-  for (const L of [...LAYERS].reverse()) {
-    const ui = P.layerUI[L.key];
-    const op = h('span', { class: 'op' }, Math.round(ui.opacity * 100) + '%');
-    const eye = h('button', { class: 'icon-btn', title: ui.visible ? '隐藏' : '显示', onclick: () => { ui.visible = !ui.visible; applyLayerUI(); renderLayers(); saveMetaSoon(); } });
-    setIcon(eye, ui.visible ? 'eye' : 'eyeOff');
-    const clr = h('button', { class: 'icon-btn', title: '清空这一层', onclick: () => clearLayer(L.key) }); setIcon(clr, 'trash');
-    el.append(h('div', { class: 'layer' + (L.key === activeLayer ? ' active' : '') + (ui.visible ? '' : ' off') },
+  for (const L of [...curStack()].reverse()) {
+    const op = h('span', { class: 'op' }, Math.round(L.opacity * 100) + '%');
+    const eye = h('button', { class: 'icon-btn', title: L.visible ? '隐藏' : '显示', onclick: () => { L.visible = !L.visible; applyLayerUI(); renderLayers(); markPreview(); } });
+    setIcon(eye, L.visible ? 'eye' : 'eyeOff');
+    const more = h('button', { class: 'icon-btn', title: '图层选项', onclick: () => layerMenu(L.id) }); setIcon(more, 'more');
+    const tags = [];
+    if (L.blend !== 'normal') tags.push(BLEND_NAME[L.blend] || L.blend);
+    if (L.id !== L.sb) tags.push('→' + LAYER_NAME[L.sb]);
+    el.append(h('div', { class: 'layer' + (L.id === activeLayer ? ' active' : '') + (L.visible ? '' : ' off') },
       eye,
-      h('span', { class: 'lname', onclick: () => { activeLayer = L.key; renderLayers(); if (toolId === 'eraser') renderTools(); } }, L.name),
-      h('input', { type: 'range', min: 0, max: 100, value: Math.round(ui.opacity * 100), oninput: e => {
-        ui.opacity = +e.target.value / 100; op.textContent = e.target.value + '%'; applyLayerUI(); saveMetaSoon();
-      }, onchange: () => { dirty.add(L.key); markDirty([]); } }),
-      op, clr));
+      h('div', { class: 'lmain', onclick: () => setActiveLayer(L.id), ondblclick: () => renameLayer(L.id) },
+        h('span', { class: 'lname' }, L.name),
+        tags.length ? h('span', { class: 'ltag', title: '→ 后面是导出到 Storyboarder 时并入的层' }, tags.join(' · ')) : null),
+      h('input', { type: 'range', min: 0, max: 100, value: Math.round(L.opacity * 100), oninput: e => {
+        L.opacity = +e.target.value / 100; op.textContent = e.target.value + '%'; applyLayerUI();
+      }, onchange: () => markPreview() }),
+      op, more));
   }
 }
-async function clearLayer(k) {
-  if (!(await confirmBox('清空图层', `清空这一格的「${LAYER_NAME[k]}」层？可以撤销。`, '清空'))) return;
-  wholeLayerEdit(k, ctx => ctx.clearRect(0, 0, W, H));
-  P.boards[cur].layers[k] = false;
+
+async function addLayer() {
+  if (xf) commitTransform();
+  const stack = curStack(); const before = structuredClone(stack);
+  const cur0 = layerOf(activeLayer);
+  const at = cur0 ? stack.indexOf(cur0) + 1 : stack.length;
+  const n = stack.filter(L => /^图层 \d+$/.test(L.name)).length + 1;
+  const L = { id: newLayerId(stack), name: `图层 ${n}`, sb: cur0?.sb || 'pencil', visible: true, opacity: 1, blend: 'normal' };
+  stack.splice(at, 0, L);
+  syncLayerCanvases(stack);
+  pushStruct(before);
+  activeLayer = L.id;
+  markPreview(); renderLayers(); renderTools();
 }
+async function renameLayer(id) {
+  const L = layerOf(id); if (!L) return;
+  const n = await askText('图层名字', L.name); if (!n) return;
+  L.name = n; saveMetaSoon(); renderLayers(); renderTools();
+}
+function moveLayer(id, d) {
+  const stack = curStack(); const i = stack.findIndex(L => L.id === id); const j = i + d;
+  if (i < 0 || j < 0 || j >= stack.length) return;
+  const before = structuredClone(stack);
+  [stack[i], stack[j]] = [stack[j], stack[i]];
+  syncLayerCanvases(stack); pushStruct(before); markPreview(); renderLayers();
+}
+function duplicateLayer(id) {
+  const stack = curStack(); const src = layerOf(id); if (!src) return;
+  const before = structuredClone(stack);
+  const nid = newLayerId(stack);
+  stack.splice(stack.indexOf(src) + 1, 0, { ...src, id: nid, name: src.name + ' 副本' });
+  syncLayerCanvases(stack);
+  layerCtx[nid].drawImage(layerCanvas[id], 0, 0);
+  pushStruct(before, {}, { [nid]: layerCtx[nid].getImageData(0, 0, W, H) });
+  P.boards[cur].layers[nid] = true; activeLayer = nid;
+  markDirty([nid]); renderLayers(); renderTools();
+}
+function mergeDown(id) {
+  const stack = curStack(); const i = stack.findIndex(L => L.id === id);
+  if (i <= 0) { toast('最下面的层没法再往下合并'); return; }
+  const up = stack[i], lo = stack[i - 1];
+  const before = structuredClone(stack);
+  const pxBefore = { [up.id]: layerCtx[up.id].getImageData(0, 0, W, H), [lo.id]: layerCtx[lo.id].getImageData(0, 0, W, H) };
+  // 下面那层自己的透明度先烧进像素，再把上层按它的透明度/混合模式叠上去
+  const tmp = mkCanvas(W, H); const t = tmp.getContext('2d');
+  t.globalAlpha = lo.opacity; t.drawImage(layerCanvas[lo.id], 0, 0);
+  t.globalAlpha = up.visible ? up.opacity : 0; t.globalCompositeOperation = gco(up.blend); t.drawImage(layerCanvas[up.id], 0, 0);
+  const lc = layerCtx[lo.id]; lc.clearRect(0, 0, W, H); lc.drawImage(tmp, 0, 0);
+  lo.opacity = 1;
+  stack.splice(i, 1);
+  syncLayerCanvases(stack);
+  pushStruct(before, pxBefore, { [lo.id]: lc.getImageData(0, 0, W, H) });
+  P.boards[cur].layers[lo.id] = true;
+  if (activeLayer === up.id) activeLayer = lo.id;
+  markDirty([lo.id]); markPreview(); renderLayers(); renderTools();
+}
+async function deleteLayer(id) {
+  const stack = curStack();
+  if (stack.length <= 1) { toast('至少要留一个图层'); return; }
+  const L = layerOf(id); if (!L) return;
+  const before = structuredClone(stack);
+  const px = P.boards[cur].layers[id] ? { [id]: layerCtx[id].getImageData(0, 0, W, H) } : {};
+  stack.splice(stack.indexOf(L), 1);
+  syncLayerCanvases(stack);
+  pushStruct(before, px, {});
+  if (activeLayer === id) activeLayer = pickActive(stack);
+  markPreview(); renderLayers(); renderTools();
+  toast(`已删除「${L.name}」，可以撤销`);
+}
+async function clearLayer(k) {
+  if (!(await confirmBox('清空图层', `清空这一格的「${layerName(k)}」层？可以撤销。`, '清空'))) return;
+  wholeLayerEdit(k, ctx => ctx.clearRect(0, 0, W, H));
+}
+async function colorToAlphaDialog(id) {
+  const L = layerOf(id); if (!L) return;
+  let color = '#ffffff', mode = 'smart', tol = 20;
+  const chips = h('div', { class: 'opt-row' });
+  const custom = h('input', { type: 'color', value: '#ffffff' });
+  const drawChips = () => {
+    chips.innerHTML = '';
+    for (const [c, label] of [['#ffffff', '白色'], ['#000000', '黑色']]) chips.append(h('button', { class: color === c ? 'on' : '', onclick: () => { color = c; drawChips(); } }, label));
+    chips.append(h('label', { class: 'cpick' + (!['#ffffff', '#000000'].includes(color) ? ' on' : '') }, custom, '其他颜色'));
+  };
+  custom.addEventListener('input', () => { color = custom.value.toLowerCase(); drawChips(); });
+  drawChips();
+  const tolRow = h('div', { class: 'field' }, h('div', { class: 'label' }, '容差（越大删得越多）'),
+    h('input', { type: 'range', min: 0, max: 80, value: tol, style: { width: '100%' }, oninput: e => { tol = +e.target.value; } }));
+  const modeRow = h('div', { class: 'opt-row' });
+  const drawMode = () => {
+    modeRow.innerHTML = '';
+    for (const [m, label] of [['smart', '智能去底'], ['exact', '只删相近颜色']]) modeRow.append(h('button', { class: mode === m ? 'on' : '', onclick: () => { mode = m; drawMode(); tolRow.classList.toggle('hidden', m !== 'exact'); } }, label));
+  };
+  drawMode(); tolRow.classList.add('hidden');
+  const ok = await dialog({
+    title: `颜色转透明 ·「${L.name}」`,
+    body: h('div', null,
+      h('p', null, sel ? '只处理选区里的部分。' : '把这一层里的某种颜色变成透明。扫描的线稿、白底参考图，用「智能去底」去掉白色，线条边缘会保持干净。'),
+      h('div', { class: 'field' }, h('div', { class: 'label' }, '要变透明的颜色'), chips),
+      h('div', { class: 'field' }, h('div', { class: 'label' }, '方式'), modeRow),
+      tolRow),
+    buttons: [{ label: '取消', value: false }, { label: '转换', value: true, primary: true }],
+  });
+  if (!ok) return;
+  let keep = null;
+  if (sel) {
+    const m = mkCanvas(W, H); const mc = m.getContext('2d'); mc.fill(sel.path);
+    const md = mc.getImageData(0, 0, W, H).data; keep = p => md[p * 4 + 3] > 127;
+  }
+  wholeLayerEdit(id, ctx => { const img = ctx.getImageData(0, 0, W, H); colorToAlpha(img, hexRGB(color), mode, tol, keep); ctx.putImageData(img, 0, 0); });
+  toast('已转换，可以撤销');
+}
+async function layerMenu(id) {
+  const L = layerOf(id); if (!L) return;
+  const stack = curStack(); const i = stack.indexOf(L);
+  const blendSel = h('select', { onchange: e => { L.blend = e.target.value; applyLayerUI(); renderLayers(); markPreview(); } },
+    BLENDS.map(([v, n]) => h('option', { value: v, selected: L.blend === v }, n)));
+  const sbSel = h('select', { onchange: e => { L.sb = e.target.value; saveMetaSoon(); renderLayers(); } },
+    LAYERS.map(l => h('option', { value: l.key, selected: L.sb === l.key }, l.name)));
+  const v = await dialog({
+    title: L.name, buttons: [{ label: '关闭', value: null }],
+    body: h('div', null,
+      h('div', { class: 'set-row' }, h('div', null, '混合模式'), blendSel),
+      h('div', { class: 'set-row' }, h('div', null, '导出到 Storyboarder 时并入', h('small', null, 'Storyboarder 只有六个固定层；自建的层会合并进这里。同时会附带一份分层 PSD，图层不会丢')), sbSel),
+      h('div', { class: 'menu', style: { marginTop: '10px' } },
+        h('button', { 'data-v': 'rename' }, '重命名'),
+        h('div', { class: 'menu-row' },
+          h('button', { 'data-v': 'up', disabled: i >= stack.length - 1 }, '上移一层'),
+          h('button', { 'data-v': 'down', disabled: i <= 0 }, '下移一层')),
+        h('button', { 'data-v': 'dup' }, '复制图层'),
+        h('button', { 'data-v': 'merge', disabled: i <= 0 }, '向下合并'),
+        h('button', { 'data-v': 'c2a' }, '颜色转透明…', h('small', null, '比如把扫描线稿、参考图的白底去掉')),
+        h('button', { 'data-v': 'clear' }, '清空内容'),
+        h('button', { 'data-v': 'delete', style: { color: '#b8402f' } }, '删除图层'))),
+    onOpen: (box, close) => box.querySelectorAll('.menu button').forEach(b => b.onclick = () => close(b.dataset.v)),
+  });
+  if (v === 'rename') renameLayer(id);
+  else if (v === 'up') moveLayer(id, 1);
+  else if (v === 'down') moveLayer(id, -1);
+  else if (v === 'dup') duplicateLayer(id);
+  else if (v === 'merge') mergeDown(id);
+  else if (v === 'c2a') colorToAlphaDialog(id);
+  else if (v === 'clear') clearLayer(id);
+  else if (v === 'delete') deleteLayer(id);
+}
+$('#btnAddLayer').onclick = addLayer;
 $('#btnRefImg').onclick = () => $('#fileImg').click();
 $('#fileImg').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
@@ -789,11 +1555,12 @@ $('#fileImg').addEventListener('change', async e => {
     const bmp = await createImageBitmap(f);
     const s = Math.min(W / bmp.width, H / bmp.height);
     const w = bmp.width * s, hh = bmp.height * s;
-    wholeLayerEdit('reference', ctx => ctx.drawImage(bmp, (W - w) / 2, (H - hh) / 2, w, hh));
+    const id = layerOf('reference') ? 'reference' : activeLayer;
+    wholeLayerEdit(id, ctx => ctx.drawImage(bmp, (W - w) / 2, (H - hh) / 2, w, hh));
     bmp.close();
-    P.boards[cur].layers.reference = true;
-    P.layerUI.reference.visible = true; applyLayerUI(); renderLayers();
-    toast('已放到「参考」层，可以调低这一层的透明度');
+    P.boards[cur].layers[id] = true;
+    ensureVisible(id);
+    toast(`已放到「${layerName(id)}」层。白底可以用图层 ⋯ 里的「颜色转透明」去掉`, 3500);
   } catch (err) { toast('读不了这张图：' + err.message); }
 });
 
@@ -812,7 +1579,7 @@ function renderStrip() {
       'data-i': i, 'data-uid': b.uid, style: { width: w + 'px' },
     },
       h('div', { class: 'thumb', style: { height: th + 'px' } }, h('img', { src: thumbURL.get(b.uid) || '', draggable: 'false', alt: '' })),
-      h('div', { class: 'meta' }, h('b', null, shots[i]), h('span', null, fmtSec(d)))));
+      h('div', { class: 'meta' }, h('b', null, shots[i], b.shotSize ? h('i', null, ' ' + b.shotSize) : null), h('span', null, (b.camMove ? b.camMove + ' · ' : '') + fmtSec(d)))));
   });
   strip.scrollLeft = keepScroll;
   const nShots = P.boards.filter((b, i) => i === 0 || b.newShot).length;
@@ -907,22 +1674,25 @@ function moveBoard(from, to) {
 }
 
 async function addBoard() {
+  if (xf) commitTransform();
   await flushBoard();
-  const b = newBoard(P.boards, P.defaultBoardTiming);
-  const { thumb, poster } = await makePreviews({}, P.layerUI, W, H, P.aspectRatio);
+  const b = newBoard(P.boards, P.defaultBoardTiming, curStack());
+  const { thumb, poster } = await makePreviews({}, b.stack, W, H, P.aspectRatio);
   await db.putBlobs([[bk(P.id, b.uid, 'thumb'), thumb], [bk(P.id, b.uid, 'poster'), poster]]);
   setThumb(b.uid, thumb);
   P.boards.splice(cur + 1, 0, b); saveMetaSoon();
   renderStrip(); await gotoBoard(cur + 1);
 }
 async function duplicateBoard() {
+  if (xf) commitTransform();
   await flushBoard();
   const src = P.boards[cur];
   const b = { ...structuredClone(src), uid: newUid(P.boards), lastEdited: Date.now(), newShot: false };
-  const parts = [...LAYER_KEYS, 'thumb', 'poster'];
+  const ids = src.stack.map(L => L.id);
+  const parts = [...ids, 'thumb', 'poster'];
   const blobs = await Promise.all(parts.map(k => db.getBlob(bk(P.id, src.uid, k))));
   await db.putBlobs(parts.map((k, j) => [bk(P.id, b.uid, k), blobs[j]]).filter(x => x[1]));
-  if (blobs[LAYER_KEYS.length]) setThumb(b.uid, blobs[LAYER_KEYS.length]);
+  if (blobs[ids.length]) setThumb(b.uid, blobs[ids.length]);
   P.boards.splice(cur + 1, 0, b); saveMetaSoon();
   renderStrip(); await gotoBoard(cur + 1);
   toast('已复制，可以在这一格上接着改');
@@ -931,7 +1701,8 @@ async function deleteBoard() {
   if (P.boards.length <= 1) { toast('至少要留一格'); return; }
   if (!(await confirmBox('删除这一格', `删除第 ${cur + 1} 格（镜头 ${computeShots()[cur]}）？删除后不能恢复。`, '删除', true))) return;
   if (stroke) cancelStroke();
-  dirty.clear(); clearTimeout(flushTimer);
+  if (xf) cancelTransform();
+  dirty.clear(); previewDirty = false; clearTimeout(flushTimer);
   const b = P.boards[cur];
   P.boards.splice(cur, 1);
   undoStacks.delete(b.uid);
@@ -1026,24 +1797,53 @@ $('#plTrack').addEventListener('pointerdown', e => {
 });
 
 /* ================= 导出 ================= */
+// 景别/运镜写进 Storyboarder 的备注第一行，导回来时再拆出来
+const SHOT_LINE = /^【景别：([^｜】]*)(?:｜运镜：([^】]*))?】\n?/;
+function notesWithShot(b) {
+  if (!b.shotSize && !b.camMove) return b.notes || '';
+  return `【景别：${b.shotSize || '—'}${b.camMove ? '｜运镜：' + b.camMove : ''}】` + (b.notes ? '\n' + b.notes : '');
+}
+function splitShotLine(notes) {
+  const m = (notes || '').match(SHOT_LINE);
+  if (!m) return { notes: notes || '' };
+  const ss = m[1].trim();
+  return { notes: notes.slice(m[0].length), shotSize: ss === '—' ? '' : ss, camMove: (m[2] || '').trim() };
+}
+function imageDataOf(src, w, hh) {
+  const c = mkCanvas(w, hh); const x = c.getContext('2d'); x.drawImage(src, 0, 0, w, hh);
+  return x.getImageData(0, 0, w, hh).data;
+}
+
 async function exportStoryboarder(project = P) {
-  if (project === P) await flushBoard();
+  if (project === P) { if (xf) commitTransform(); await flushBoard(); }
   const base = safeName(project.name);
+  const [w, hh] = boardSize(project.aspectRatio);
   const pr = busy('正在打包…');
   try {
-    const files = []; const out = []; let time = 0;
+    const files = []; const out = []; let time = 0; let psdN = 0;
     const shots = computeShots(project.boards);
     const durOf = b => (b.duration != null && isFinite(b.duration)) ? Number(b.duration) : Number(project.defaultBoardTiming || 2000);
     for (const [i, b] of project.boards.entries()) {
       pr.set(`正在打包第 ${i + 1} / ${project.boards.length} 格…`);
+      const stack = ensureStack(b, project.layerUI);
       const url = `board-${i + 1}-${b.uid}.png`;
+      const blobs = {}, bmps = {};
+      for (const L of stack) {
+        if (!b.layers?.[L.id]) continue;
+        const blob = await db.getBlob(bk(project.id, b.uid, L.id)); if (!blob) continue;
+        blobs[L.id] = blob; bmps[L.id] = await createImageBitmap(blob);
+      }
+      // Storyboarder 的六个层：每个层 = 并入它的、显示中的那些层合成
       const layers = {};
       for (const k of LAYER_KEYS) {
-        if (!b.layers?.[k]) continue;
-        const blob = await db.getBlob(bk(project.id, b.uid, k)); if (!blob) continue;
+        const members = stack.filter(L => L.sb === k && L.visible && bmps[L.id]);
+        if (!members.length) continue;
         const lu = url.replace('.png', `-${k}.png`);
-        layers[k] = { url: lu, opacity: project.layerUI?.[k]?.opacity ?? 1 };
-        files.push({ name: `${base}/images/${lu}`, data: blob });
+        let data = null, opacity = 1;
+        if (members.length === 1 && members[0].blend === 'normal') { data = blobs[members[0].id]; opacity = members[0].opacity; }
+        else { const c = mkCanvas(w, hh); compositeInto(c.getContext('2d'), bmps, members, w, hh, false); data = await canvasToBlob(c); }
+        layers[k] = { url: lu, opacity };
+        files.push({ name: `${base}/images/${lu}`, data });
       }
       const thumb = await db.getBlob(bk(project.id, b.uid, 'thumb'));
       const poster = await db.getBlob(bk(project.id, b.uid, 'poster'));
@@ -1051,17 +1851,28 @@ async function exportStoryboarder(project = P) {
       if (poster) files.push({ name: `${base}/images/${url.replace('.png', '-posterframe.jpg')}`, data: poster });
       const d = durOf(b);
       const o = { uid: b.uid, url, newShot: !!b.newShot, lastEdited: b.lastEdited || Date.now(), layers, number: i + 1, shot: shots[i], time, duration: d, lineMileage: b.lineMileage || 0 };
+      // 有自建图层、混合模式或隐藏层时，附一份分层 PSD（Storyboarder 里「在 Photoshop 中编辑」打开的就是它，导回分镜本也从它恢复图层）
+      const builtin = id => LAYER_KEYS.includes(id);
+      if (stack.some(L => !builtin(L.id) || L.blend !== 'normal' || (!L.visible && bmps[L.id]))) {
+        pr.set(`正在打包第 ${i + 1} / ${project.boards.length} 格（写分层 PSD）…`);
+        const psdLayers = stack.map(L => ({ name: builtin(L.id) ? L.id : L.name, visible: L.visible, opacity: L.opacity, blend: L.blend, data: bmps[L.id] ? imageDataOf(bmps[L.id], w, hh) : null }));
+        const cc = mkCanvas(w, hh); const cx = cc.getContext('2d'); compositeInto(cx, bmps, stack, w, hh, true);
+        const link = url.replace('.png', '.psd');
+        files.push({ name: `${base}/images/${link}`, data: writePSD(w, hh, psdLayers, cx.getImageData(0, 0, w, hh).data) });
+        o.link = link; psdN++;
+      }
+      Object.values(bmps).forEach(x => x.close());
       if (b.dialogue) o.dialogue = b.dialogue;
       if (b.action) o.action = b.action;
-      if (b.notes) o.notes = b.notes;
+      const notes = notesWithShot(b); if (notes) o.notes = notes;
       out.push(o); time += d;
     }
-    const json = { version: '3.0.0', aspectRatio: project.aspectRatio, fps: project.fps || 24, defaultBoardTiming: project.defaultBoardTiming || 2000, boards: out };
+    const json = { version: project.sbVersion || '3.0.0', aspectRatio: project.aspectRatio, fps: project.fps || 24, defaultBoardTiming: project.defaultBoardTiming || 2000, boards: out };
     files.unshift({ name: `${base}/${base}.storyboarder`, data: JSON.stringify(json, null, 2) });
     pr.set('正在生成 zip…');
     const zip = await makeZip(files);
     download(zip, `${base}.zip`);
-    toast('已导出。在电脑上解压后，用 Storyboarder 打开里面的 .storyboarder 文件', 4500);
+    toast(`已导出${psdN ? `（${psdN} 格附带分层 PSD）` : ''}。在电脑上解压后，用 Storyboarder 打开里面的 .storyboarder 文件`, 5000);
   } finally { pr.close(); }
 }
 
@@ -1128,8 +1939,9 @@ async function exportVideo() {
 }
 
 async function exportBoardPNG() {
+  if (xf) commitTransform();
   await flushBoard();
-  const { canvas } = await makePreviews(layerCanvas, P.layerUI, W, H, P.aspectRatio);
+  const { canvas } = await makePreviews(layerCanvas, curStack(), W, H, P.aspectRatio);
   download(await canvasToBlob(canvas), `${safeName(P.name)}-${computeShots()[cur]}.png`);
 }
 
@@ -1164,50 +1976,105 @@ async function importZip(file) {
       name: sbName.split('/').pop().replace(/\.storyboarder$/i, ''),
       aspectRatio: ar, fps: Number(data.fps) || 24, defaultBoardTiming: Number(data.defaultBoardTiming) || 2000,
       created: Date.now(), updated: Date.now(), layerUI: defaultLayerUI(), boards: [], lastBoard: 0,
+      sbVersion: data.version ? String(data.version) : undefined,
     };
-    const tmp = Object.fromEntries(LAYER_KEYS.map(k => [k, mkCanvas(w, hh)]));
     const fileAt = async url => url ? (await z.get(dir + 'images/' + url)) || (await z.get(dir + url)) : null;
-    let opacitySet = false;
+    let fromPSD = 0, psdFailed = 0;
     for (const [i, sb] of data.boards.entries()) {
       pr.set(`正在导入第 ${i + 1} / ${data.boards.length} 格…`);
+      const sn = splitShotLine(sb.notes);
       const b = {
         uid: sb.uid && !proj.boards.some(x => x.uid === sb.uid) ? String(sb.uid) : newUid(proj.boards),
         newShot: !!sb.newShot,
         duration: sb.duration != null && isFinite(Number(sb.duration)) ? Number(sb.duration) : proj.defaultBoardTiming,
-        dialogue: sb.dialogue || '', action: sb.action || '', notes: sb.notes || '',
+        dialogue: sb.dialogue || '', action: sb.action || '', notes: sn.notes,
         layers: {}, lastEdited: sb.lastEdited || Date.now(), lineMileage: Number(sb.lineMileage) || 0,
       };
-      const src = {};
-      for (const [k, l] of Object.entries(sb.layers || {})) if (l && l.url) src[k] = l.url;
-      if (!src.fill && sb.url && !Object.keys(src).length) src.fill = sb.url; // 老版本只有一张主图
-      const puts = []; const sources = {};
-      for (const k of LAYER_KEYS) {
-        const c = tmp[k]; const cx = c.getContext('2d'); cx.clearRect(0, 0, w, hh);
-        let has = false;
-        const urls = k === 'reference' ? [src['shot-generator'], src.reference] : [src[k]];
-        for (const u of urls) {
-          const bytes = await fileAt(u); if (!bytes) continue;
-          try {
-            const bmp = await createImageBitmap(new Blob([bytes]));
-            cx.drawImage(bmp, 0, 0, w, hh); bmp.close(); has = true;
-          } catch { /* 坏图跳过 */ }
+      if (sn.shotSize) b.shotSize = sn.shotSize;
+      if (sn.camMove) b.camMove = sn.camMove;
+      // 在 Photoshop 里改过的格子：Storyboarder 会把自建图层压进「参考」层，真正的分层在 .psd 里，优先用它
+      let built = null;
+      if (sb.link && /\.psd$/i.test(sb.link)) {
+        const bytes = await fileAt(sb.link);
+        const mt = z.mtime(dir + 'images/' + sb.link) || z.mtime(dir + sb.link);
+        // PSD 比这一格最后一次在 Storyboarder 里画的时间还旧，说明之后又在 Storyboarder 里改过，那就用 PNG
+        const fresh = !sb.lastEdited || !mt || mt.getTime() >= Number(sb.lastEdited) - 15 * 60e3;
+        if (bytes && fresh) {
+          pr.set(`正在导入第 ${i + 1} / ${data.boards.length} 格（读取 PSD 图层）…`);
+          try { built = stackFromPSD(await readPSD(bytes), w, hh); fromPSD++; } catch (err) { console.warn('PSD', sb.link, err); psdFailed++; }
         }
-        if (!has) continue;
-        b.layers[k] = true; sources[k] = c;
-        puts.push([bk(proj.id, b.uid, k), await canvasToBlob(c)]);
-        if (!opacitySet && sb.layers?.[k]?.opacity != null) proj.layerUI[k].opacity = clamp(Number(sb.layers[k].opacity) || 1, 0, 1);
       }
-      opacitySet = opacitySet || Object.keys(sources).length > 0;
-      const { thumb, poster } = await makePreviews(sources, proj.layerUI, w, hh, ar);
+      if (!built) built = await stackFromPNG(sb, fileAt, w, hh);
+      b.stack = built.stack;
+      const puts = [];
+      for (const [id, c] of Object.entries(built.canvases)) { b.layers[id] = true; puts.push([bk(proj.id, b.uid, id), await canvasToBlob(c)]); }
+      const { thumb, poster } = await makePreviews(built.canvases, b.stack, w, hh, ar);
       puts.push([bk(proj.id, b.uid, 'thumb'), thumb], [bk(proj.id, b.uid, 'poster'), poster]);
       await db.putBlobs(puts);
       proj.boards.push(b);
     }
     if (!proj.boards.length) proj.boards.push(newBoard([], proj.defaultBoardTiming));
     await db.putProject(proj);
-    toast(`已导入「${proj.name}」，共 ${proj.boards.length} 格`);
+    toast(`已导入「${proj.name}」，共 ${proj.boards.length} 格${fromPSD ? `，其中 ${fromPSD} 格从 PSD 恢复了图层` : ''}${psdFailed ? `（${psdFailed} 个 PSD 读不了，用了 Storyboarder 的图）` : ''}`, 5000);
     return proj.id;
   } finally { pr.close(); }
+}
+
+// Storyboarder 自己的 PNG 层
+async function stackFromPNG(sb, fileAt, w, hh) {
+  const stack = defaultStack(); const canvases = {};
+  const src = {};
+  for (const [k, l] of Object.entries(sb.layers || {})) if (l && l.url) src[k] = l.url;
+  if (!src.fill && sb.url && !Object.keys(src).length) src.fill = sb.url; // 老版本只有一张主图
+  for (const L of stack) {
+    const k = L.id;
+    const urls = k === 'reference' ? [src['shot-generator'], src.reference] : [src[k]];
+    let c = null;
+    for (const u of urls) {
+      const bytes = await fileAt(u); if (!bytes) continue;
+      try {
+        const bmp = await createImageBitmap(new Blob([bytes]));
+        c ||= mkCanvas(w, hh); c.getContext('2d').drawImage(bmp, 0, 0, w, hh); bmp.close();
+      } catch { /* 坏图跳过 */ }
+    }
+    if (c) canvases[k] = c;
+    if (sb.layers?.[k]?.opacity != null) L.opacity = clamp(Number(sb.layers[k].opacity), 0, 1);
+  }
+  return { stack, canvases };
+}
+
+// PSD 的图层 → 分镜本的图层栈。名字是 reference/fill/… 的层对应固定层，其余是自建层，导出时并入它下面最近的固定层
+function stackFromPSD(psd, w, hh) {
+  const stack = []; const canvases = {}; const used = new Set();
+  let lastSb = 'reference';
+  const scratch = mkCanvas(psd.width, psd.height); const sx = scratch.getContext('2d');
+  const plainWhite = d => { if (!d) return true; for (let i = 0; i < d.length; i += 4) if (d[i + 3] < 255 || d[i] < 248 || d[i + 1] < 248 || d[i + 2] < 248) return false; return true; };
+  psd.layers.forEach((pl, idx) => {
+    const key = pl.name.trim().toLowerCase();
+    if (idx === 0 && /^(背景|background)$/i.test(pl.name.trim()) && plainWhite(pl.data)) return; // 纯白背景不要
+    let L;
+    if (LAYER_KEYS.includes(key) && !used.has(key)) { L = { id: key, name: LAYER_NAME[key], sb: key }; used.add(key); lastSb = key; }
+    else {
+      if (!pl.data) return; // 空的自建层不要
+      L = { id: newLayerId(stack), name: key === 'shot-generator' ? '3D 参考' : (pl.group ? `${pl.group}/${pl.name}` : pl.name), sb: key === 'shot-generator' ? 'reference' : lastSb };
+    }
+    Object.assign(L, { visible: pl.visible, opacity: Math.round(pl.opacity * 1000) / 1000, blend: pl.blend || 'normal' });
+    stack.push(L);
+    if (pl.data) {
+      sx.clearRect(0, 0, psd.width, psd.height);
+      sx.putImageData(new ImageData(pl.data, psd.width, psd.height), 0, 0);
+      const c = mkCanvas(w, hh); c.getContext('2d').drawImage(scratch, 0, 0, w, hh);
+      canvases[L.id] = c;
+    }
+  });
+  // 补上 PSD 里没有的固定层，放在合适的位置
+  LAYER_KEYS.forEach((k, ki) => {
+    if (used.has(k)) return;
+    let at = 0;
+    stack.forEach((L, i) => { if (LAYER_KEYS.indexOf(L.sb) <= ki) at = i + 1; });
+    stack.splice(at, 0, { id: k, name: LAYER_NAME[k], sb: k, visible: true, opacity: 1, blend: 'normal' });
+  });
+  return { stack, canvases };
 }
 
 /* ================= 首页 ================= */
@@ -1281,7 +2148,7 @@ async function newProjectDialog() {
   };
   proj.boards.push(newBoard([], timing));
   const [w, hh] = boardSize(ratio);
-  const { thumb, poster } = await makePreviews({}, proj.layerUI, w, hh, ratio);
+  const { thumb, poster } = await makePreviews({}, proj.boards[0].stack, w, hh, ratio);
   await db.putBlobs([[bk(proj.id, proj.boards[0].uid, 'thumb'), thumb], [bk(proj.id, proj.boards[0].uid, 'poster'), poster]]);
   await db.putProject(proj);
   navigator.storage?.persist?.();
@@ -1291,8 +2158,10 @@ async function newProjectDialog() {
 async function openProject(id) {
   const p = await db.getProject(id); if (!p) { toast('找不到这个项目'); return; }
   P = p; P.layerUI = Object.assign(defaultLayerUI(), P.layerUI || {});
+  P.boards.forEach(b => ensureStack(b, P.layerUI)); // 旧项目：六个固定层，沿用原来全局的显示/透明度
   [W, H] = boardSize(P.aspectRatio);
-  undoStacks.clear(); dirty.clear();
+  undoStacks.clear(); dirty.clear(); previewDirty = false;
+  sel = null; xf = null; drag = null;
   thumbURL.forEach(u => URL.revokeObjectURL(u)); thumbURL.clear();
   await Promise.all(P.boards.map(async b => {
     const blob = await db.getBlob(bk(P.id, b.uid, 'thumb'));
@@ -1305,16 +2174,15 @@ async function openProject(id) {
   $('#btnOnion').classList.toggle('on', settings.onion);
   if (window.innerWidth <= 900) $('#editor').classList.add('panel-hidden');
   buildPaper();
-  activeLayer = toolId === 'eraser' ? 'pencil' : tools[toolId].layer;
-  renderTools();
   cur = clamp(P.lastBoard || 0, 0, P.boards.length - 1);
+  activeLayer = pickActive(P.boards[cur].stack);
   renderStrip();
   await loadBoard(cur);
   requestAnimationFrame(() => { fitView(); scrollStripTo(cur); });
   history.replaceState(null, '', '#' + P.id);
 }
 async function showHome() {
-  if (P) { if (stroke) endStroke(); await flushBoard(); }
+  if (P) { if (stroke) endStroke(); if (xf) commitTransform(); drag = null; await flushBoard(); }
   P = null; history.replaceState(null, '', location.pathname);
   $('#editor').classList.add('hidden'); $('#home').classList.remove('hidden');
   await renderHome();
@@ -1335,6 +2203,7 @@ async function openSettings() {
     body: h('div', null,
       row('手指也能画画', settings.penSeen ? '已检测到手写笔。关掉时手指只用来移动、缩放画布（防手掌误触）' : '还没检测到手写笔，目前手指可以画', chk('fingerDraw')),
       row('防抖', '让线条更顺，越高越稳但会有一点拖尾', h('input', { type: 'range', min: 0, max: 150, value: Math.round(settings.stabilizer * 100), oninput: e => { settings.stabilizer = +e.target.value / 100; saveSettings(); } })),
+      row('选工具时自动切图层', '在固定层上时，选钢笔就跳到「墨线」层、选明暗就跳到「明暗」层；选中自己建的层时不会跳走。关掉后，所有工具都画在图层面板里选中的那一层', chk('autoLayer')),
       row('播放和视频显示台词字幕', null, chk('subtitles')),
       row('笔迹调试', '每次抬笔显示这一下画面变化了多少（排查线条跳动用）', chk('debugStroke')),
       row('新格子默认时长', null, defSel),
@@ -1365,6 +2234,24 @@ $('#btnRedo').onclick = redo;
 $('#btnFit').onclick = fitView;
 $('#btnFlip').onclick = () => { view.flip = !view.flip; $('#btnFlip').classList.toggle('on', view.flip); applyView(); };
 $('#btnOnion').onclick = () => { settings.onion = !settings.onion; saveSettings(); $('#btnOnion').classList.toggle('on', settings.onion); renderOnion(); };
+setIcon($('#btnGuides'), 'guides');
+setIcon($('#btnAddLayer'), 'plus');
+const guidesOn = () => Object.values(settings.guides || {}).some(Boolean);
+$('#btnGuides').classList.toggle('on', guidesOn());
+$('#btnGuides').onclick = () => {
+  const g = settings.guides ||= {};
+  const row = (key, title, sub) => h('div', { class: 'set-row' }, h('div', null, title, sub ? h('small', null, sub) : null),
+    h('input', { type: 'checkbox', checked: !!g[key], onchange: e => { g[key] = e.target.checked; saveSettings(); drawOverlay(); $('#btnGuides').classList.toggle('on', guidesOn()); } }));
+  dialog({
+    title: '参考线（只是看，不会画进画里）', wide: true,
+    body: h('div', null,
+      row('thirds', '三分线', '构图用的井字线'),
+      row('safe', '安全框', '实线 = 动作安全区 90%，虚线 = 字幕安全区 80%'),
+      row('center', '中心十字'),
+      row('scope', W / H < 2.3 ? '宽银幕遮幅 2.39:1' : '16:9 遮幅', '把画面上下（或左右）遮暗，看裁成别的画幅时的构图')),
+    buttons: [{ label: '完成', value: null, primary: true }],
+  });
+};
 $('#btnPlay').onclick = () => openPlayer(cur);
 $('#btnExport').onclick = openExportMenu;
 $('#btnSettings').onclick = openSettings;
@@ -1394,7 +2281,13 @@ window.addEventListener('keydown', e => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
   else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+  else if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); if (xf) commitTransform(); clearSelection(); }
+  else if (mod && e.key.toLowerCase() === 't') { e.preventDefault(); if (sel && !xf) { selectTool('select'); startTransform(); } }
   else if (mod) return;
+  else if (xf && e.key === 'Enter') commitTransform();
+  else if (xf && e.key === 'Escape') cancelTransform();
+  else if (sel && e.key === 'Escape') clearSelection();
+  else if (sel && (e.key === 'Delete' || e.key === 'Backspace')) clearSelectionPixels();
   else if (e.key === ' ') { e.preventDefault(); spaceDown = true; }
   else if (e.key === 'ArrowLeft') gotoBoard(cur - 1);
   else if (e.key === 'ArrowRight') gotoBoard(cur + 1);
@@ -1416,7 +2309,7 @@ window.addEventListener('resize', () => {
     if (P) fitView();
   }, 150);
 });
-document.addEventListener('visibilitychange', () => { if (document.hidden && P) { if (stroke) endStroke(); flushBoard(); } });
+document.addEventListener('visibilitychange', () => { if (document.hidden && P) { if (stroke) endStroke(); if (xf) commitTransform(); flushBoard(); } });
 window.addEventListener('pagehide', () => { if (P) flushBoard(); });
 
 /* ================= 启动 ================= */

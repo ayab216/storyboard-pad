@@ -100,13 +100,15 @@ export async function readZip(blob) {
     if (dv.getUint32(p, true) !== 0x02014b50) break;
     const flags = dv.getUint16(p + 8, true);
     const method = dv.getUint16(p + 10, true);
+    const dtime = dv.getUint16(p + 12, true), ddate = dv.getUint16(p + 14, true);
+    const mtime = new Date(1980 + (ddate >> 9), ((ddate >> 5) & 15) - 1, ddate & 31, dtime >> 11, (dtime >> 5) & 63, (dtime & 31) * 2);
     const csize = dv.getUint32(p + 20, true);
     const nlen = dv.getUint16(p + 28, true);
     const elen = dv.getUint16(p + 30, true);
     const clen = dv.getUint16(p + 32, true);
     const lho = dv.getUint32(p + 42, true);
     const name = decodeName(buf.subarray(p + 46, p + 46 + nlen), flags & 0x800).replace(/\\/g, '/');
-    entries.set(name, { method, csize, lho });
+    entries.set(name, { method, csize, lho, mtime });
     p += 46 + nlen + elen + clen;
   }
 
@@ -125,5 +127,7 @@ export async function readZip(blob) {
     throw new Error('不支持的压缩方式：' + e.method);
   }
 
-  return { names: [...entries.keys()], get };
+  // 压缩包里记录的修改时间（压缩时那台电脑的本地时间）
+  const mtime = name => entries.get(name)?.mtime || null;
+  return { names: [...entries.keys()], get, mtime };
 }

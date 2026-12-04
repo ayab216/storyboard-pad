@@ -8,7 +8,7 @@
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
 <title>分镜本</title>
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 
@@ -37,6 +37,7 @@
     <button id="btnFlip" class="icon-btn" title="水平翻转画布（只是看，不改画）"></button>
     <button id="btnFit" class="icon-btn" title="画布适应屏幕"></button>
     <button id="btnOnion" class="icon-btn" title="洋葱皮：叠显上一格"></button>
+    <button id="btnGuides" class="icon-btn" title="参考线：三分线、安全框、遮幅"></button>
     <span class="sep"></span>
     <button id="btnPlay" class="primary play-btn"></button>
     <button id="btnExport" class="icon-btn" title="导出"></button>
@@ -46,13 +47,18 @@
 
   <div class="main">
     <aside id="tools" class="tools"></aside>
-    <div id="stage" class="stage"><div id="paper" class="paper"></div></div>
+    <div id="stage" class="stage"><div id="paper" class="paper"></div><div id="ctxbar" class="ctxbar hidden"></div></div>
     <aside id="panel" class="panel">
       <section>
         <div class="board-head">
           <div><div id="bTitle" class="b-title"></div><div id="bStart" class="b-sub"></div></div>
           <label class="switch" title="从这一格开始一个新镜头"><input type="checkbox" id="bNewShot"><span>新镜头</span></label>
         </div>
+      </section>
+      <section>
+        <div class="label row"><span>图层 <span class="hint">点名字选中 · 双击改名 · ⋯ 更多</span></span><button id="btnAddLayer" class="icon-btn add-layer" title="新建图层（在选中层的上面）"></button></div>
+        <div id="layers" class="layers"></div>
+        <button id="btnRefImg" class="wide">导入参考图</button>
       </section>
       <section>
         <div class="label">时长</div>
@@ -65,17 +71,16 @@
         <div id="bFrames" class="b-sub"></div>
       </section>
       <section>
+        <div class="shot-row">
+          <label><span class="label">景别</span><select id="bShotSize"></select></label>
+          <label><span class="label">运镜</span><select id="bCamMove"></select></label>
+        </div>
         <div class="label">台词</div>
         <textarea id="bDialogue" rows="2" placeholder="角色说的话"></textarea>
         <div class="label">动作</div>
         <textarea id="bAction" rows="2" placeholder="画面里发生了什么"></textarea>
         <div class="label">备注</div>
         <textarea id="bNotes" rows="2" placeholder="镜头运动、音效、想法……"></textarea>
-      </section>
-      <section>
-        <div class="label row">图层 <span class="hint">点名字设为橡皮的当前层</span></div>
-        <div id="layers" class="layers"></div>
-        <button id="btnRefImg" class="wide">导入参考图到「参考」层</button>
       </section>
     </aside>
   </div>
@@ -117,6 +122,6 @@
 <input type="file" id="fileZip" accept=".zip,application/zip" hidden>
 <input type="file" id="fileImg" accept="image/*" hidden>
 
-<script type="module" src="app.js?v=4"></script>
+<script type="module" src="app.js?v=5"></script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 // 离线缓存：联网时优先取最新文件，断网时用缓存
-const CACHE = 'sbpad-v4';
-const ASSETS = ['./', './index.html', './style.css?v=4', './app.js?v=4', './app.js', './db.js', './zip.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const CACHE = 'sbpad-v5';
+const ASSETS = ['./', './index.html', './style.css?v=5', './app.js?v=5', './app.js', './db.js', './zip.js', './psd.js', './imgops.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
