@@ -215,7 +215,11 @@ const view = { x: 0, y: 0, s: 1, flip: false };
 let loadToken = 0;
 let metaDirty = false;
 
-const boardSize = ar => ar >= 1 ? [Math.round(900 * ar), 900] : [900, Math.round(900 / ar)];
+// 画布尺寸：短边 = base 像素（Storyboarder 固定 900；16:9 + 1080 = 1920×1080）
+const boardSize = (ar, base = 900) => ar >= 1 ? [Math.round(base * ar), base] : [base, Math.round(base / ar)];
+const projBase = p => p.base || 900;
+const SIZES = [[900, '900', '和 Storyboarder 一样'], [1080, '1080p', '推荐，16:9 时是 1920×1080'], [1440, '2K', ''], [2160, '4K', '很占内存，平板上可能会卡']];
+const sizeLabel = (ar, base) => boardSize(ar, base).join('×');
 const thumbSize = ar => [Math.floor(60 * ar) * 2, 120];
 const dur = b => (b.duration != null && isFinite(b.duration)) ? Number(b.duration) : Number(P.defaultBoardTiming || 2000);
 const defaultLayerUI = () => Object.fromEntries(LAYER_KEYS.map(k => [k, { visible: true, opacity: 1 }]));
@@ -1817,7 +1821,8 @@ function imageDataOf(src, w, hh) {
 async function exportStoryboarder(project = P) {
   if (project === P) { if (xf) commitTransform(); await flushBoard(); }
   const base = safeName(project.name);
-  const [w, hh] = boardSize(project.aspectRatio);
+  const [w, hh] = boardSize(project.aspectRatio); // Storyboarder 固定 900 高
+  const sameSize = projBase(project) === 900;
   const pr = busy('正在打包…');
   try {
     const files = []; const out = []; let time = 0; let psdN = 0;
@@ -1840,13 +1845,16 @@ async function exportStoryboarder(project = P) {
         if (!members.length) continue;
         const lu = url.replace('.png', `-${k}.png`);
         let data = null, opacity = 1;
-        if (members.length === 1 && members[0].blend === 'normal') { data = blobs[members[0].id]; opacity = members[0].opacity; }
+        // 画布不是 900 高时（比如 1080p 项目）要缩回 Storyboarder 的尺寸，不能直接用原图
+        if (members.length === 1 && members[0].blend === 'normal' && sameSize) { data = blobs[members[0].id]; opacity = members[0].opacity; }
+        else if (members.length === 1 && members[0].blend === 'normal') { const c = mkCanvas(w, hh); const cx = c.getContext('2d'); cx.imageSmoothingQuality = 'high'; cx.drawImage(bmps[members[0].id], 0, 0, w, hh); data = await canvasToBlob(c); opacity = members[0].opacity; }
         else { const c = mkCanvas(w, hh); compositeInto(c.getContext('2d'), bmps, members, w, hh, false); data = await canvasToBlob(c); }
         layers[k] = { url: lu, opacity };
         files.push({ name: `${base}/images/${lu}`, data });
       }
       const thumb = await db.getBlob(bk(project.id, b.uid, 'thumb'));
-      const poster = await db.getBlob(bk(project.id, b.uid, 'poster'));
+      let poster = await db.getBlob(bk(project.id, b.uid, 'poster'));
+      if (!sameSize) { const c = mkCanvas(w, hh); compositeInto(c.getContext('2d'), bmps, stack, w, hh, true); poster = await canvasToBlob(c, 'image/jpeg', 0.88); }
       if (thumb) files.push({ name: `${base}/images/${url.replace('.png', '-thumbnail.png')}`, data: thumb });
       if (poster) files.push({ name: `${base}/images/${url.replace('.png', '-posterframe.jpg')}`, data: poster });
       const d = durOf(b);
@@ -1876,6 +1884,107 @@ async function exportStoryboarder(project = P) {
   } finally { pr.close(); }
 }
 
+/* ---------- 导出给 Umoupen：每格一个分层 PSD + 合成 PNG + 镜头表 ---------- */
+const csvCell = v => { const s = String(v ?? ''); return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+async function exportUmoupen(project = P) {
+  if (project === P) { if (xf) commitTransform(); await flushBoard(); }
+  const base = safeName(project.name);
+  const [w, hh] = boardSize(project.aspectRatio, Math.max(projBase(project), 1080));
+  const pr = busy('正在打包…');
+  try {
+    const files = []; const rows = [];
+    const fps = project.fps || 24;
+    const shots = computeShots(project.boards);
+    const durOf = b => (b.duration != null && isFinite(b.duration)) ? Number(b.duration) : Number(project.defaultBoardTiming || 2000);
+    const pad = String(project.boards.length).length > 3 ? String(project.boards.length).length : 3;
+    let t = 0, frame = 0;
+    for (const [i, b] of project.boards.entries()) {
+      pr.set(`正在打包第 ${i + 1} / ${project.boards.length} 格…`);
+      const stack = ensureStack(b, project.layerUI);
+      const bmps = {};
+      for (const L of stack) {
+        if (!b.layers?.[L.id]) continue;
+        const blob = await db.getBlob(bk(project.id, b.uid, L.id)); if (blob) bmps[L.id] = await createImageBitmap(blob);
+      }
+      const fname = `${String(i + 1).padStart(pad, '0')}_${shots[i]}`;
+      // 空层不写进 PSD；全空的格子也留一个空白层，免得 PSD 打不开
+      const psdLayers = stack.filter(L => bmps[L.id]).map(L => ({ name: L.name || LAYER_NAME[L.id] || L.id, visible: L.visible, opacity: L.opacity, blend: L.blend, data: imageDataOf(bmps[L.id], w, hh) }));
+      if (!psdLayers.length) psdLayers.push({ name: '图层 1', visible: true, opacity: 1, blend: 'normal', data: new Uint8ClampedArray(w * hh * 4) });
+      const cc = mkCanvas(w, hh); const cx = cc.getContext('2d'); cx.imageSmoothingQuality = 'high';
+      compositeInto(cx, bmps, stack, w, hh, true);
+      files.push({ name: `${base}-Umoupen/PSD/${fname}.psd`, data: writePSD(w, hh, psdLayers, cx.getImageData(0, 0, w, hh).data) });
+      files.push({ name: `${base}-Umoupen/PNG/${fname}.png`, data: await canvasToBlob(cc) });
+      Object.values(bmps).forEach(x => x.close());
+      const d = durOf(b); const frames = Math.max(1, Math.round(d / 1000 * fps));
+      rows.push([i + 1, shots[i], (t / 1000).toFixed(2), (d / 1000).toFixed(2), frames, frame + 1, b.shotSize || '', b.camMove || '', b.dialogue || '', b.action || '', b.notes || '']);
+      t += d; frame += frames;
+    }
+    const head = ['序号', '镜头', '开始秒', '时长秒', '帧数', '开始帧', '景别', '运镜', '台词', '动作', '备注'];
+    const csv = '﻿' + [head, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+    files.push({ name: `${base}-Umoupen/镜头表.csv`, data: csv });
+    const readme = [
+      `「${project.name}」从分镜本导出给 Umoupen`,
+      `画布 ${w}×${hh} · ${project.boards.length} 格 · 总长 ${fmtTime(t)} · ${fps} fps`,
+      '',
+      'PSD/  每格一个分层 PSD，图层名和分镜本里一样，隐藏的图层在 PSD 里也是隐藏的。',
+      '      文件名 = 序号_镜头号，按名字排序就是播放顺序。',
+      'PNG/  每格合成好的图（不分层），想快速导入整套时用。',
+      '镜头表.csv  每格的开始时间、时长、帧数、景别、运镜、台词、动作、备注（Excel 可直接打开）。',
+      '',
+      '如果 Umoupen 导入 PSD 时只有一张图：试试把 PSD 一张张拖进已有的画面，或者先用 PNG，',
+      '时长照镜头表填；也可以在分镜本里「导出动态分镜视频」，让 Umoupen 智能导入视频自动切格。',
+    ].join('\r\n');
+    files.push({ name: `${base}-Umoupen/说明.txt`, data: '﻿' + readme });
+    pr.set('正在生成 zip…');
+    download(await makeZip(files), `${base}-Umoupen.zip`);
+    toast(`已导出 ${project.boards.length} 格（${w}×${hh}，分层 PSD + PNG + 镜头表）`, 5000);
+  } finally { pr.close(); }
+}
+
+/* ---------- 放大画布（比如 1600×900 → 1920×1080）：每层重新采样 ---------- */
+async function resizeProjectDialog(p) {
+  const curB = projBase(p); const ar = p.aspectRatio;
+  const opts = SIZES.filter(([v]) => v > curB);
+  if (!opts.length) { toast('已经是最大尺寸了'); return; }
+  const v = await dialog({
+    title: '放大画布', buttons: [{ label: '取消', value: null }],
+    body: h('div', null,
+      h('p', { class: 'hint' }, `现在是 ${sizeLabel(ar, curB)}。放大后所有格子的每一层都会按比例放大（不会裁切，线条会稍微软一点），以后画的新内容就是高清的。导出 Storyboarder 时仍会缩回 900 高。建议先导出一份备份。`),
+      h('div', { class: 'menu' }, opts.map(([val, label, sub]) => h('button', { 'data-v': val }, `${label}：${sizeLabel(ar, val)}`, sub ? h('small', null, sub) : null)))),
+    onOpen: (box, close) => box.querySelectorAll('.menu button').forEach(b => b.onclick = () => close(+b.dataset.v)),
+  });
+  if (v) await resizeProject(p, v);
+}
+async function resizeProject(p, newBase) {
+  const wasOpen = P && P.id === p.id;
+  if (wasOpen) { if (stroke) endStroke(); if (xf) commitTransform(); drag = null; await flushBoard(); p = P; }
+  const [w, hh] = boardSize(p.aspectRatio, newBase);
+  const pr = busy('正在放大…');
+  try {
+    for (const [i, b] of p.boards.entries()) {
+      pr.set(`正在放大第 ${i + 1} / ${p.boards.length} 格…`);
+      const stack = ensureStack(b, p.layerUI);
+      const bmps = {}; const puts = [];
+      for (const L of stack) {
+        if (!b.layers?.[L.id]) continue;
+        const blob = await db.getBlob(bk(p.id, b.uid, L.id)); if (!blob) continue;
+        const bmp = await createImageBitmap(blob);
+        const c = mkCanvas(w, hh); const cx = c.getContext('2d'); cx.imageSmoothingQuality = 'high'; cx.drawImage(bmp, 0, 0, w, hh);
+        bmp.close(); bmps[L.id] = c;
+        puts.push([bk(p.id, b.uid, L.id), await canvasToBlob(c)]);
+      }
+      const { thumb, poster } = await makePreviews(bmps, stack, w, hh, p.aspectRatio);
+      puts.push([bk(p.id, b.uid, 'thumb'), thumb], [bk(p.id, b.uid, 'poster'), poster]);
+      await db.putBlobs(puts);
+    }
+    p.base = newBase; p.updated = Date.now();
+    await db.putProject(p);
+    toast(`画布已放大到 ${w}×${hh}`);
+  } catch (e) { console.error(e); toast('放大失败：' + e.message, 5000); }
+  finally { pr.close(); }
+  if (wasOpen) await openProject(p.id); else await renderHome();
+}
+
 async function exportVideo() {
   if (typeof MediaRecorder === 'undefined') { toast('这个浏览器不支持录制视频'); return; }
   await flushBoard();
@@ -1891,7 +2000,9 @@ async function exportVideo() {
   try {
     const bmps = [];
     for (const b of P.boards) { const blob = await db.getBlob(bk(P.id, b.uid, 'poster')); bmps.push(blob ? await createImageBitmap(blob) : null); }
-    const vw = W - (W % 2), vh = H - (H % 2);
+    // 视频至少 1080p（Umoupen 可以智能导入视频，自动识别每格的停留）
+    const [OW, OH] = boardSize(P.aspectRatio, Math.max(projBase(P), 1080));
+    const vw = OW - (OW % 2), vh = OH - (OH % 2);
     const c = mkCanvas(vw, vh); const ctx = c.getContext('2d');
     const starts = []; let t = 0; for (const b of P.boards) { starts.push(t); t += dur(b); }
     const draw = ms => {
@@ -1949,12 +2060,13 @@ function openExportMenu() {
   dialog({
     title: '导出', buttons: [{ label: '关闭', value: null }],
     body: h('div', { class: 'menu' },
-      h('button', { 'data-v': 'sb' }, '导出 Storyboarder 项目（.zip）', h('small', null, '在电脑上解压，用 Storyboarder 打开继续精修；也是备份的好办法')),
-      h('button', { 'data-v': 'video' }, '导出动态分镜视频', h('small', null, '按每格时长生成视频，可选烧入台词字幕')),
+      h('button', { 'data-v': 'umo' }, '导出给 Umoupen（.zip）', h('small', null, '每格一个分层 PSD + 合成 PNG + 镜头表，至少 1920×1080')),
+      h('button', { 'data-v': 'sb' }, '导出 Storyboarder 项目（.zip）', h('small', null, '在电脑上解压，用 Storyboarder 打开继续精修；也是备份的好办法（导回分镜本不丢图层）')),
+      h('button', { 'data-v': 'video' }, '导出动态分镜视频', h('small', null, '按每格时长生成视频（至少 1080p），可选烧入台词字幕；Umoupen 能智能导入视频自动切格')),
       h('button', { 'data-v': 'png' }, '导出当前格图片（PNG）', h('small', null, '所有图层合成后的这一格'))),
     onOpen: (box, close) => box.querySelectorAll('.menu button').forEach(b => b.onclick = () => {
       close(null);
-      ({ sb: () => exportStoryboarder(), video: exportVideo, png: exportBoardPNG })[b.dataset.v]();
+      ({ umo: () => exportUmoupen(), sb: () => exportStoryboarder(), video: exportVideo, png: exportBoardPNG })[b.dataset.v]();
     }),
   });
 }
@@ -2107,6 +2219,8 @@ async function projectMenu(p) {
     body: h('div', { class: 'menu' },
       h('button', { 'data-v': 'rename' }, '重命名'),
       h('button', { 'data-v': 'export' }, '导出 Storyboarder 项目（.zip）'),
+      h('button', { 'data-v': 'umo' }, '导出给 Umoupen（.zip）'),
+      h('button', { 'data-v': 'resize' }, `放大画布（现在 ${sizeLabel(p.aspectRatio, projBase(p))}）`),
       h('button', { 'data-v': 'delete', style: { color: '#b8402f' } }, '删除这个分镜')),
     onOpen: (box, close) => box.querySelectorAll('.menu button').forEach(b => b.onclick = () => close(b.dataset.v)),
   });
@@ -2115,6 +2229,10 @@ async function projectMenu(p) {
     p.name = n; p.updated = Date.now(); await db.putProject(p); renderHome();
   } else if (v === 'export') {
     await exportStoryboarder(p);
+  } else if (v === 'umo') {
+    await exportUmoupen(p);
+  } else if (v === 'resize') {
+    await resizeProjectDialog(p);
   } else if (v === 'delete') {
     if (!(await confirmBox('删除分镜', `确定删除「${p.name}」？这个设备上的所有格子都会被删掉，不能恢复。建议先导出备份。`, '删除', true))) return;
     await db.deleteProject(p.id); toast('已删除'); renderHome();
@@ -2122,10 +2240,16 @@ async function projectMenu(p) {
 }
 
 async function newProjectDialog() {
-  let ratio = 16 / 9, timing = 2000;
+  let ratio = 16 / 9, timing = 2000, base = 1080;
   const name = h('input', { type: 'text', value: '', placeholder: '比如：毕设 第三场' });
+  const sizeRow = h('div', { class: 'opt-row' });
+  const drawSizes = () => {
+    sizeRow.innerHTML = '';
+    for (const [v, label, sub] of SIZES) sizeRow.append(h('button', { class: v === base ? 'on' : '', title: sub, onclick: () => { base = v; drawSizes(); } }, `${label}（${sizeLabel(ratio, v)}）`));
+  };
+  drawSizes();
   const ratioRow = h('div', { class: 'opt-row' }, RATIOS.map(r => h('button', { class: r.v === ratio ? 'on' : '', onclick: e => {
-    ratio = r.v; ratioRow.querySelectorAll('button').forEach(b => b.classList.remove('on')); e.target.classList.add('on');
+    ratio = r.v; ratioRow.querySelectorAll('button').forEach(b => b.classList.remove('on')); e.target.classList.add('on'); drawSizes();
   } }, r.label)));
   const timingRow = h('div', { class: 'opt-row' }, [1000, 1500, 2000, 3000].map(t => h('button', { class: t === timing ? 'on' : '', onclick: e => {
     timing = t; timingRow.querySelectorAll('button').forEach(b => b.classList.remove('on')); e.target.classList.add('on');
@@ -2135,6 +2259,7 @@ async function newProjectDialog() {
     body: h('div', null,
       h('div', { class: 'field' }, h('div', { class: 'label' }, '名字'), name),
       h('div', { class: 'field' }, h('div', { class: 'label' }, '画幅比例（建好后不能改）'), ratioRow),
+      h('div', { class: 'field' }, h('div', { class: 'label' }, '画布尺寸（以后可以放大）'), sizeRow),
       h('div', { class: 'field' }, h('div', { class: 'label' }, '每格默认时长'), timingRow)),
     buttons: [{ label: '取消', value: false }, { label: '开始画', value: true, primary: true }],
     onOpen: () => name.focus(),
@@ -2144,10 +2269,10 @@ async function newProjectDialog() {
     id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     name: name.value.trim() || `分镜 ${new Date().toLocaleDateString('zh-CN')}`,
     aspectRatio: ratio, fps: 24, defaultBoardTiming: timing, created: Date.now(), updated: Date.now(),
-    layerUI: defaultLayerUI(), boards: [], lastBoard: 0,
+    layerUI: defaultLayerUI(), boards: [], lastBoard: 0, base,
   };
   proj.boards.push(newBoard([], timing));
-  const [w, hh] = boardSize(ratio);
+  const [w, hh] = boardSize(ratio, base);
   const { thumb, poster } = await makePreviews({}, proj.boards[0].stack, w, hh, ratio);
   await db.putBlobs([[bk(proj.id, proj.boards[0].uid, 'thumb'), thumb], [bk(proj.id, proj.boards[0].uid, 'poster'), poster]]);
   await db.putProject(proj);
@@ -2159,7 +2284,7 @@ async function openProject(id) {
   const p = await db.getProject(id); if (!p) { toast('找不到这个项目'); return; }
   P = p; P.layerUI = Object.assign(defaultLayerUI(), P.layerUI || {});
   P.boards.forEach(b => ensureStack(b, P.layerUI)); // 旧项目：六个固定层，沿用原来全局的显示/透明度
-  [W, H] = boardSize(P.aspectRatio);
+  [W, H] = boardSize(P.aspectRatio, projBase(P));
   undoStacks.clear(); dirty.clear(); previewDirty = false;
   sel = null; xf = null; drag = null;
   thumbURL.forEach(u => URL.revokeObjectURL(u)); thumbURL.clear();
@@ -2208,6 +2333,7 @@ async function openSettings() {
       row('笔迹调试', '每次抬笔显示这一下画面变化了多少（排查线条跳动用）', chk('debugStroke')),
       row('新格子默认时长', null, defSel),
       row('帧率', '只影响帧数显示和导出', fpsSel),
+      row('画布尺寸', `现在 ${W}×${H}。导出 Storyboarder 时会缩回 900 高`, projBase(P) < 2160 ? h('button', { onclick: () => resizeProjectDialog(P) }, '放大…') : h('span')),
       row('手势', '两指捏合/拖动 = 缩放和移动画布，两指轻点 = 撤销，三指轻点 = 重做。只用笔画画时，单根手指和手掌不会动画布', h('span')),
       row('存储', est || '数据存在本机浏览器', h('span'))),
     buttons: [{ label: '完成', value: null, primary: true }],
